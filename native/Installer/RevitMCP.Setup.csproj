@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RollForward Condition="'$(RevitYear)' == '2025'">Major</RollForward>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>RevitMCP-Setup</AssemblyName>
+    <AssemblyName Condition="'$(RevitYear)' == '2025'">RevitMCP-2025-Setup</AssemblyName>
+    <RootNamespace>RevitMCP.Setup</RootNamespace>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\Shared\Target.cs" Link="Target.cs" />
+    <EmbeddedResource Include="$(PayloadZip)" LogicalName="RevitMCP.zip" Condition="'$(PayloadZip)' != ''" />
+  </ItemGroup>
+  <Target Name="RequirePayload" BeforeTargets="PrepareForPublish">
+    <Error Condition="!Exists('$(PayloadZip)')" Text="Run native\package.ps1 to package the add-in and bridge." />
+  </Target>
+</Project>
