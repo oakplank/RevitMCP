@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RoslynDir>$(MSBuildSDKsPath)\..\Roslyn\bincore</RoslynDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\Shared\ToolSpec.cs;..\Shared\ScriptCatalog.cs;..\Shared\Plan*.cs" />
+    <Compile Include="..\Shared\Target.cs;..\Installer\ConnectionCheck.cs" />
+    <Compile Include="..\Addin\ScriptCompiler.cs;..\Addin\ScriptEdits.cs;..\Addin\ScriptRunner.cs;..\Addin\WorkingView.cs" />
+    <Reference Include="Microsoft.CodeAnalysis" HintPath="$(RoslynDir)\Microsoft.CodeAnalysis.dll" />
+    <Reference Include="Microsoft.CodeAnalysis.CSharp" HintPath="$(RoslynDir)\Microsoft.CodeAnalysis.CSharp.dll" />
+  </ItemGroup>
+</Project>

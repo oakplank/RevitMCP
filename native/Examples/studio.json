@@ -1,0 +1,30 @@
+{
+  "units": "in",
+  "walls": [
+    {"id":"S","start":[0,0],"end":[288,0],"thickness":6,"height":108},
+    {"id":"E","start":[288,0],"end":[288,216],"thickness":6,"height":108},
+    {"id":"N","start":[288,216],"end":[0,216],"thickness":6,"height":108},
+    {"id":"W","start":[0,216],"end":[0,0],"thickness":6,"height":108},
+    {"id":"P1","start":[108,108],"end":[108,216],"thickness":4.5,"height":108},
+    {"id":"P2","start":[0,108],"end":[108,108],"thickness":4.5,"height":108}
+  ],
+  "doors": [
+    {"id":"D1","wall":"S","at":60,"width":36,"height":80,"hinge":"start","swing":"left"},
+    {"id":"D2","wall":"P1","at":28,"width":30,"height":80,"hinge":"end","swing":"left"}
+  ],
+  "windows": [
+    {"id":"W1","wall":"S","at":192,"width":60,"height":48,"sill":32,"facing":"right"},
+    {"id":"W2","wall":"N","at":230,"width":30,"height":24,"sill":60,"facing":"right"},
+    {"id":"W3","wall":"E","at":110,"width":48,"height":48,"sill":36,"facing":"right"}
+  ],
+  "fixtures": [
+    {"id":"T1","kind":"toilet","point":[27,192],"angle":270,"elevation":0},
+    {"id":"L1","kind":"lavatory","point":[18,133],"angle":0,"elevation":0},
+    {"id":"K1","kind":"sink","point":[200,201],"angle":270,"elevation":0}
+  ],
+  "rooms": [
+    {"id":"R1","name":"Bath","point":[54,158]},
+    {"id":"R2","name":"Studio","point":[177,90]}
+  ],
+  "floors":[{"id":"FL1","boundary":[[-3,-3],[291,-3],[291,219],[-3,219]]}]
+}

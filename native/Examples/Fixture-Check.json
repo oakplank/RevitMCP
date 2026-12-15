@@ -1,0 +1,16 @@
+{
+  "units":"in",
+  "walls":[
+    {"id":"N","start":[144,144],"end":[0,144],"height":108,"thickness":6,"representation":"generic"},
+    {"id":"E","start":[144,0],"end":[144,144],"height":108,"thickness":6,"representation":"generic"},
+    {"id":"S","start":[0,0],"end":[144,0],"height":108,"thickness":6,"representation":"generic"},
+    {"id":"W","start":[0,144],"end":[0,0],"height":108,"thickness":6,"representation":"generic"}
+  ],
+  "floors":[{"id":"Slab","boundary":[[-3,-3],[147,-3],[147,147],[-3,147]],"thickness":6,"representation":"generic"}],
+  "fixtures":[
+    {"id":"SOUTH","kind":"toilet","point":[72,141],"angle":270,"front_offset_degrees":-90,"elevation":0},
+    {"id":"WEST","kind":"toilet","point":[141,72],"angle":180,"front_offset_degrees":-90,"elevation":0},
+    {"id":"NORTH","kind":"toilet","point":[72,3],"angle":90,"front_offset_degrees":-90,"elevation":0},
+    {"id":"EAST","kind":"toilet","point":[3,72],"angle":0,"front_offset_degrees":-90,"elevation":0}
+  ]
+}

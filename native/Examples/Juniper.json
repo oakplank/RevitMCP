@@ -1,0 +1,78 @@
+{
+  "units":"in",
+  "stories": [
+    {"id":"Ground","elevation":0},
+    {"id":"Upper","elevation":120}
+  ],
+  "materials": [
+    {"id":"Brick","color":"#AF6347"},
+    {"id":"Sage","color":"#55746A"},
+    {"id":"Plaster","color":"#F1ECE2"},
+    {"id":"Timber","color":"#BC946B"},
+    {"id":"Oak","color":"#D7B688"},
+    {"id":"Zinc","color":"#364858"},
+    {"id":"Wool","color":"#DFC98E"}
+  ],
+  "assemblies": [
+    {"id":"GardenWall","layers":[{"material":"Brick","thickness":1,"function":"finish1"},{"material":"Wool","thickness":1,"function":"insulation"},{"material":"Timber","thickness":5.5,"function":"structure"},{"material":"Plaster","thickness":0.5,"function":"finish2"}]},
+    {"id":"UpperWall","layers":[{"material":"Sage","thickness":1,"function":"finish1"},{"material":"Wool","thickness":1,"function":"insulation"},{"material":"Timber","thickness":5.5,"function":"structure"},{"material":"Plaster","thickness":0.5,"function":"finish2"}]},
+    {"id":"Partition","layers":[{"material":"Plaster","thickness":0.5,"function":"finish1"},{"material":"Timber","thickness":3.5,"function":"structure"},{"material":"Plaster","thickness":0.5,"function":"finish2"}]},
+    {"id":"OakFloor","layers":[{"material":"Oak","thickness":0.75,"function":"finish1"},{"material":"Timber","thickness":10.75,"function":"structure"},{"material":"Plaster","thickness":0.5,"function":"finish2"}]},
+    {"id":"MetalRoof","layers":[{"material":"Zinc","thickness":0.5,"function":"finish1"},{"material":"Timber","thickness":7.5,"function":"structure"},{"material":"Plaster","thickness":0.5,"function":"finish2"}]}
+  ],
+  "walls": [
+    {"id":"G1","story":"Ground","start":[0,0],"end":[360,0],"assembly":"GardenWall","exterior":"right","height":108},
+    {"id":"G2","story":"Ground","start":[360,0],"end":[360,264],"assembly":"GardenWall","exterior":"right","height":108},
+    {"id":"G3","story":"Ground","start":[360,264],"end":[0,264],"assembly":"GardenWall","exterior":"right","height":108},
+    {"id":"G4","story":"Ground","start":[0,264],"end":[0,0],"assembly":"GardenWall","exterior":"right","height":108},
+    {"id":"U1","story":"Upper","start":[0,0],"end":[360,0],"assembly":"UpperWall","exterior":"right","height":108,"top_roof":"Main"},
+    {"id":"U2","story":"Upper","start":[360,0],"end":[360,264],"assembly":"UpperWall","exterior":"right","height":108,"top_roof":"Main"},
+    {"id":"U3","story":"Upper","start":[360,264],"end":[0,264],"assembly":"UpperWall","exterior":"right","height":108,"top_roof":"Main"},
+    {"id":"U4","story":"Upper","start":[0,264],"end":[0,0],"assembly":"UpperWall","exterior":"right","height":108,"top_roof":"Main"},
+    {"id":"U5","story":"Upper","start":[0,156],"end":[360,156],"assembly":"Partition","exterior":"left","height":108,"top_roof":"Main"},
+    {"id":"U6","story":"Upper","start":[240,156],"end":[240,264],"assembly":"Partition","exterior":"left","height":108,"top_roof":"Main"}
+  ],
+  "doors": [
+    {"id":"D1","wall":"G1","at":180,"width":36,"height":84,"hinge":"end","hinge_offset":0,"swing":"left","representation":"resize"},
+    {"id":"D2","wall":"U5","at":90,"width":32,"height":80,"hinge":"start","hinge_offset":0,"swing":"left","representation":"resize"},
+    {"id":"D3","wall":"U5","at":274,"width":30,"height":80,"hinge":"end","hinge_offset":0,"swing":"left","representation":"resize"}
+  ],
+  "windows": [
+    {"id":"V1","wall":"G1","at":77,"width":60,"height":54,"sill":30,"facing":"right","representation":"resize"},
+    {"id":"V2","wall":"G1","at":283,"width":60,"height":54,"sill":30,"facing":"right","representation":"resize"},
+    {"id":"V3","wall":"G2","at":72,"width":42,"height":54,"sill":30,"facing":"right","representation":"resize"},
+    {"id":"V4","wall":"G2","at":192,"width":42,"height":54,"sill":30,"facing":"right","representation":"resize"},
+    {"id":"V5","wall":"G3","at":180,"width":60,"height":42,"sill":42,"facing":"right","representation":"resize"},
+    {"id":"V6","wall":"G4","at":132,"width":60,"height":54,"sill":30,"facing":"right","representation":"resize"},
+    {"id":"V7","wall":"U1","at":77,"width":42,"height":54,"sill":30,"facing":"right","representation":"resize"},
+    {"id":"V8","wall":"U1","at":180,"width":42,"height":54,"sill":30,"facing":"right","representation":"resize"},
+    {"id":"V9","wall":"U1","at":283,"width":42,"height":54,"sill":30,"facing":"right","representation":"resize"},
+    {"id":"V10","wall":"U2","at":82,"width":42,"height":54,"sill":30,"facing":"right","representation":"resize"},
+    {"id":"V11","wall":"U3","at":60,"width":30,"height":24,"sill":60,"facing":"right","representation":"resize"},
+    {"id":"V12","wall":"U3","at":240,"width":60,"height":54,"sill":30,"facing":"right","representation":"resize"},
+    {"id":"V13","wall":"U4","at":62,"width":42,"height":54,"sill":30,"facing":"right","representation":"resize"},
+    {"id":"V14","wall":"U4","at":186,"width":42,"height":54,"sill":30,"facing":"right","representation":"resize"}
+  ],
+  "fixtures": [
+    {"id":"P1","story":"Ground","kind":"kitchen sink","point":[180,260],"angle":270,"width":36,"depth":25,"height":36,"elevation":0,"representation":"geometry","anchor":"back_center"},
+    {"id":"P2","story":"Upper","kind":"toilet","point":[270,260],"angle":270,"width":18,"depth":29,"height":31.5,"elevation":0,"representation":"geometry","anchor":"back_center"},
+    {"id":"P3","story":"Upper","kind":"vanity sink","point":[356,199],"angle":180,"width":36,"depth":22,"height":35,"elevation":0,"representation":"geometry","anchor":"back_center"}
+  ],
+  "rooms": [
+    {"id":"R1","story":"Ground","name":"Living and kitchen","point":[180,183]},
+    {"id":"R2","story":"Upper","name":"Loft","point":[303,84]},
+    {"id":"R3","story":"Upper","name":"Bedroom","point":[152,216]},
+    {"id":"R4","story":"Upper","name":"Bath","point":[301,208]}
+  ],
+  "floors": [
+    {"id":"F1","story":"Ground","boundary":[[-4,-4],[364,-4],[364,268],[-4,268]],"assembly":"OakFloor"},
+    {"id":"F2","story":"Upper","boundary":[[-4,-4],[364,-4],[364,268],[-4,268]],"assembly":"OakFloor"}
+  ],
+  "roofs": [
+    {"id":"Entry","story":"Ground","boundary":[[132,-52],[228,-52],[228,-4],[132,-4]],"underside":90,"shape":"shed","pitch":0.25,"slope_edge":0,"assembly":"MetalRoof"},
+    {"id":"Main","story":"Upper","boundary":[[-18,-18],[378,-18],[378,282],[-18,282]],"underside":100,"shape":"gable","pitch":0.5,"slope_edge":1,"assembly":"MetalRoof"}
+  ],
+  "stairs": [
+    {"id":"ST1","story":"Ground","top_floor":"F2","start":[65,90],"end":[252,90],"width":48,"opening_width":56,"risers":18,"guard_offset":2}
+  ]
+}
