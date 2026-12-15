@@ -1,0 +1,50 @@
+{
+  "units": "in",
+  "walls": [
+    {"id":"W01","start":[0,0],"end":[300,0],"thickness":8,"height":108,"representation":"generic","exterior":"right"},
+    {"id":"W02","start":[300,120],"end":[300,0],"thickness":8,"height":108,"representation":"generic","exterior":"left"},
+    {"id":"W03","start":[300,120],"end":[456,120],"thickness":8,"height":108,"representation":"generic","exterior":"right"},
+    {"id":"W04","start":[456,360],"end":[456,120],"thickness":8,"height":108,"representation":"generic","exterior":"left"},
+    {"id":"W05","start":[456,360],"end":[0,360],"thickness":8,"height":108,"representation":"generic","exterior":"right"},
+    {"id":"W06","start":[0,0],"end":[0,360],"thickness":8,"height":108,"representation":"generic","exterior":"left"},
+    {"id":"W07","start":[456,216],"end":[0,216],"thickness":4.5,"height":108,"representation":"generic"},
+    {"id":"W08","start":[168,216],"end":[168,360],"thickness":4.5,"height":108,"representation":"generic"},
+    {"id":"W09","start":[288,360],"end":[288,216],"thickness":4.5,"height":108,"representation":"generic"},
+    {"id":"W10","start":[144,102],"end":[144,0],"thickness":4.5,"height":108,"representation":"generic"}
+  ],
+  "doors": [
+    {"id":"D01","wall":"W01","at":216,"width":36,"height":84,"hinge":"end","hinge_offset":0,"swing":"left","representation":"resize"},
+    {"id":"D02","wall":"W02","at":48,"width":36,"height":80,"hinge":"start","hinge_offset":0,"swing":"left","representation":"resize"},
+    {"id":"D03","wall":"W07","at":324,"width":32,"height":80,"hinge":"end","hinge_offset":0,"swing":"right","representation":"resize"},
+    {"id":"D04","wall":"W07","at":240,"width":30,"height":80,"hinge":"start","hinge_offset":0,"swing":"right","representation":"resize"},
+    {"id":"D05","wall":"W07","at":132,"width":32,"height":80,"hinge":"end","hinge_offset":0,"swing":"right","representation":"resize"}
+  ],
+  "windows": [
+    {"id":"G01","wall":"W01","at":78,"width":48,"height":42,"sill":42,"facing":"right","representation":"resize"},
+    {"id":"G02","wall":"W03","at":84,"width":72,"height":54,"sill":30,"facing":"right","representation":"resize"},
+    {"id":"G03","wall":"W04","at":192,"width":48,"height":54,"sill":30,"facing":"left","representation":"resize"},
+    {"id":"G04","wall":"W04","at":66,"width":54,"height":48,"sill":36,"facing":"left","representation":"resize"},
+    {"id":"G05","wall":"W05","at":84,"width":60,"height":48,"sill":36,"facing":"right","representation":"resize"},
+    {"id":"G06","wall":"W05","at":228,"width":30,"height":20,"sill":64,"facing":"right","representation":"resize"},
+    {"id":"G07","wall":"W05","at":372,"width":60,"height":48,"sill":36,"facing":"right","representation":"resize"},
+    {"id":"G08","wall":"W06","at":144,"width":60,"height":54,"sill":30,"facing":"left","representation":"resize"}
+  ],
+  "fixtures": [
+    {"id":"F01","kind":"toilet","point":[232,356],"angle":270,"elevation":0,"width":18,"depth":29,"height":31.5,"representation":"geometry","anchor":"back_center"},
+    {"id":"F02","kind":"vanity sink","point":[285.75,270],"angle":180,"elevation":0,"width":36,"depth":22,"height":35,"representation":"geometry","anchor":"back_center"},
+    {"id":"F03","kind":"shower tray","point":[170.25,334],"angle":0,"elevation":0,"width":44,"depth":38,"height":4.5,"representation":"geometry","anchor":"back_center"},
+    {"id":"F04","kind":"kitchen sink","point":[78,4],"angle":90,"elevation":0,"width":36,"depth":25,"height":36,"representation":"geometry","anchor":"back_center"}
+  ],
+  "rooms": [
+    {"id":"BRA","name":"Bedroom A","point":[78,288]},
+    {"id":"B","name":"Bath","point":[214,276]},
+    {"id":"BRB","name":"Bedroom B","point":[370,288]},
+    {"id":"LDK","name":"Living / Dining / Kitchen","point":[218,138]}
+  ],
+  "floors": [
+    {"id":"S01","boundary":[[-4,-4],[304,-4],[304,116],[460,116],[460,364],[-4,364]],"thickness":5.5,"representation":"generic"}
+  ],
+  "roofs": [
+    {"id":"S02","boundary":[[-16,-16],[316,-16],[316,104],[472,104],[472,376],[-16,376]],"underside":108,"thickness":9.5,"representation":"generic"}
+  ]
+}

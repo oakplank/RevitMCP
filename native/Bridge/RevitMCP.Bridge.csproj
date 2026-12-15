@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RollForward Condition="'$(RevitYear)' == '2025'">Major</RollForward>
+    <AssemblyName>RevitMCP</AssemblyName>
+    <RootNamespace>RevitMCP</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App" />
+    <Compile Include="..\Shared\*.cs" Link="Shared\%(Filename)%(Extension)" />
+    <InternalsVisibleTo Include="RevitMCP.Tests" />
+  </ItemGroup>
+</Project>

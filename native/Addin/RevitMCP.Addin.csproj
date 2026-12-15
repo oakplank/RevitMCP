@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <UseWPF>true</UseWPF>
+    <RootNamespace>RevitMCP.Addin</RootNamespace>
+    <RoslynDir>$(MSBuildSDKsPath)\..\Roslyn\bincore</RoslynDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App" />
+    <Compile Include="..\Shared\*.cs" Link="Shared\%(Filename)%(Extension)" />
+    <EmbeddedResource Include="..\Examples\Alder-Bend.json" LogicalName="Alder-Bend.json" />
+    <Using Include="System.IO" />
+    <Reference Include="RevitAPI" HintPath="$(RevitDir)\RevitAPI.dll" Private="false" />
+    <Reference Include="RevitAPIUI" HintPath="$(RevitDir)\RevitAPIUI.dll" Private="false" />
+    <Reference Include="Microsoft.CodeAnalysis" HintPath="$(RoslynDir)\Microsoft.CodeAnalysis.dll" Private="true" />
+    <Reference Include="Microsoft.CodeAnalysis.CSharp" HintPath="$(RoslynDir)\Microsoft.CodeAnalysis.CSharp.dll" Private="true" />
+  </ItemGroup>
+  <Target Name="CheckRevit" BeforeTargets="ResolveReferences">
+    <Error Condition="!Exists('$(RevitDir)\RevitAPIUI.dll')" Text="Install Revit $(RevitYear) or set RevitDir to its API assemblies folder." />
+    <Error Condition="'$(RevitYear)' == '2025' and !$(NETCoreSdkVersion.StartsWith('8.'))" Text="Build the 2025 package with the .NET 8 SDK to include a compatible Roslyn compiler." />
+  </Target>
+</Project>
