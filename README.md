@@ -56,16 +56,6 @@ For an existing model, start by checking the document, view and element IDs. A s
 
 **C# runs with your Windows permissions.** Revit asks before each script preview and commit unless you grant temporary trust for that connection and document. Revit rollback cannot undo file or network activity. Your MCP client may send model data and images to its provider. See [code and trust](native/README.md#code-and-trust) and the [C# preview test](native/README.md#test-a-c-preview).
 
-## Try a two-story model
-
-The [Juniper example](native/Examples/Juniper.json) includes two floors, a stair opening, a railing, layered finishes, a gable roof and a shed canopy. [Preview Juniper](native/README.md#preview-two-stories-with-juniper) in an empty Revit 2027 test project. You can inspect both plans and cutaways without keeping the model.
-
-| Exterior | Upper-floor cutaway |
-| :---: | :---: |
-| ![Juniper exterior with a gable roof and entry canopy](docs/images/juniper-exterior.png) | ![Juniper upper floor showing the stair opening, railing and bathroom](docs/images/juniper-cutaway.png) |
-
-Captured in Revit 2027 during a Juniper preview. Fixtures are schematic. A successful preview checks model geometry and placement. Construction details still need review.
-
 ## Moving from pyRevit
 
 This version replaces the Python server and pyRevit routes. It works with your existing MCP client. The previous extension and web chat remain available at [the last pyRevit revision](https://github.com/oakplank/RevitMCP/tree/32c9ae80f691dffca644ebc70217ec70f8cdf0fc).
