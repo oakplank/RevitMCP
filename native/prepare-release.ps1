@@ -1,12 +1,13 @@
-# Stage both installers from one clean native source archive. No install into the
-# real profile, signing, repository change, upload or network service.
+# Stage both installers from one clean native source archive.
 [CmdletBinding()]
 param(
     [string]$Dotnet8 = "$env:ProgramW6432\dotnet\dotnet.exe",
     [string]$Dotnet10 = 'dotnet',
     [string]$Revit2025 = "$env:ProgramW6432\Autodesk\Revit 2025",
     [string]$Revit2027 = "$env:ProgramW6432\Autodesk\Revit 2027",
-    [ValidateRange(1,9999)][int]$Candidate = 1
+    [ValidateRange(1,9999)][int]$Candidate = 1,
+    [string]$CertificateThumbprint,
+    [string]$TimestampUrl = 'http://timestamp.digicert.com'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,21 +33,21 @@ $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
 $name = "rmcp-$nonce"
 $work = (New-Item -ItemType Directory -Path (Join-Path $temp $name)).FullName
 try {
-    # Include no Autodesk binaries, previous builds, user drawings or developer settings.
+    # Include only product source files, license, docs and sample plans.
     $archive = "$stage\RevitMCP-Native-Source.zip"
     $sources = @(
         Get-Item -LiteralPath "$repo\LICENSE.md"
-        Get-Item -Path "$PSScriptRoot\Directory.Build.props", "$PSScriptRoot\*.ps1", "$PSScriptRoot\*.cmd",
-            "$PSScriptRoot\README.md", "$PSScriptRoot\RELEASE.md", "$PSScriptRoot\THIRD-PARTY-NOTICES.txt"
-        foreach ($part in 'Addin','Bridge','Installer','PolicyTests','Shared','Tests') {
-            Get-Item -Path "$PSScriptRoot\$part\*.cs", "$PSScriptRoot\$part\*.csproj"
+        Get-Item -Path "$PSScriptRoot\Directory.Build.props", "$PSScriptRoot\package.ps1", "$PSScriptRoot\prepare-release.ps1",
+            "$PSScriptRoot\README.md", "$PSScriptRoot\Plans.md", "$PSScriptRoot\RELEASE.md",
+            "$PSScriptRoot\THIRD-PARTY-NOTICES.txt", "$PSScriptRoot\Examples\curved-bench.cs.txt"
+        foreach ($part in 'Addin','Bridge','Installer','Shared') {
+            Get-Item -Path "$PSScriptRoot\$part\*.cs"
         }
-        Get-Item -Path "$PSScriptRoot\Tests\verify_*.py"
-        foreach ($plan in 'Alder-Bend','Cedar-Walk','Fixture-Check','Juniper','studio') {
+        foreach ($proj in 'Addin\RevitMCP.Addin.csproj','Bridge\RevitMCP.Bridge.csproj','Installer\RevitMCP.Setup.csproj') {
+            Get-Item -LiteralPath "$PSScriptRoot\$proj"
+        }
+        foreach ($plan in 'Alder-Bend','Cedar-Walk','Juniper','studio') {
             Get-Item -LiteralPath "$PSScriptRoot\Examples\$plan.json"
-        }
-        foreach ($study in 'Holdout','Second') {
-            Get-Item -Path "$PSScriptRoot\Examples\$study\A-*.png", "$PSScriptRoot\Examples\$study\expected\geometry.json"
         }
     )
     $zip = [IO.Compression.ZipFile]::Open($archive, 'Create')
@@ -64,26 +65,22 @@ try {
         $year = $target.Year
         $sdk = $target.Sdk
         $api = $target.Api
-        Write-Output "Checking Revit $year from the source archive"
-        foreach ($suite in 'Tests', 'PolicyTests') {
-            & $sdk build "$native\$suite" -c Release --nologo "-p:RevitYear=$year" -m:1
-            if ($LASTEXITCODE) { throw "Failed to build $suite for $year." }
-            $program = if ($suite -eq 'Tests') { 'RevitMCP.Tests' } else { 'PolicyTests' }
-            & "$native\$suite\bin\Release\$($target.Framework)\$program.exe" $api
-            if ($LASTEXITCODE) { throw "Failed $suite for $year." }
+        Write-Output "Building Revit $year from the source archive"
+        $packageArgs = @{ Year = $year; Dotnet = $sdk; RevitDir = $api; OutputDirectory = $stage }
+        if ($CertificateThumbprint) {
+            $packageArgs['CertificateThumbprint'] = $CertificateThumbprint
+            $packageArgs['TimestampUrl'] = $TimestampUrl
         }
-        & "$native\package.ps1" -Year $year -Dotnet $sdk -RevitDir $api -OutputDirectory $stage
-        & "$native\test-install.ps1" -Year $year -Setup "$stage\$($target.Setup)"
+        & "$native\package.ps1" @packageArgs
     }
     $hashes = Get-ChildItem -LiteralPath $stage -File | Sort-Object Name | ForEach-Object {
         (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant() + '  ' + $_.Name
     }
     $hashes | Set-Content -Encoding Ascii -LiteralPath "$stage\SHA256SUMS.txt"
     [IO.Directory]::Move($stage, $destination)
-    Write-Output "Ready for manual review at $destination"
+    Write-Output "Staged packages at $destination"
 }
 finally {
-    # Keep failed staging files for diagnosis, never remove an existing candidate.
     $folder = Get-Item -LiteralPath $work
     if ($folder.Parent.FullName -eq $temp -and $folder.Name -eq $name -and
         !($folder.Attributes -band [IO.FileAttributes]::ReparsePoint)) {

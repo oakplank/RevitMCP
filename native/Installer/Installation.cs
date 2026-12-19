@@ -17,6 +17,28 @@ internal sealed class Installation
     public bool Installed => File.Exists(receipt);
     public string? CompatibilityWarning { get; }
 
+    public string? InstalledVersion
+    {
+        get
+        {
+            if (!File.Exists(Command)) return null;
+            try
+            {
+                var info = System.Diagnostics.FileVersionInfo.GetVersionInfo(Command);
+                string? version = string.IsNullOrWhiteSpace(info.ProductVersion) ? info.FileVersion : info.ProductVersion;
+                if (string.IsNullOrWhiteSpace(version)) return null;
+                version = version.Trim();
+                int plus = version.IndexOf('+');
+                if (plus >= 0) version = version[..plus].Trim();
+                return version.Length == 0 ? null : version;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+    }
+
     public Installation(string? root = null)
     {
         string local = root == null ? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
@@ -46,6 +68,112 @@ internal sealed class Installation
             [Target.ServerName] = new { command = Command, args = Target.LaunchArgs(access, compact) }
         }
     }, new JsonSerializerOptions { WriteIndented = true });
+
+    public object StatusReport()
+    {
+        bool installed = Installed;
+        bool matches = false;
+        string? mismatch = null;
+        string detail;
+        if (!installed)
+        {
+            detail = HasOrphanedInstallationFiles() ? "corrupt_or_foreign" : "not_installed";
+        }
+        else
+        {
+            try
+            {
+                CheckInstallation();
+                matches = true;
+                detail = "current";
+            }
+            catch (Exception error)
+            {
+                mismatch = error.Message;
+                detail = IsForeignOrCorrupt() ? "corrupt_or_foreign" : "update_or_repair_needed";
+            }
+        }
+        return new
+        {
+            product = Product,
+            revit_year = Target.Year,
+            package_version = Target.Version,
+            installed,
+            installed_version = InstalledVersion,
+            matches_package = matches,
+            status_detail = detail,
+            mismatch_reason = mismatch,
+            install_directory = directory,
+            command = Command,
+            manifest_path = manifest,
+            manifest_exists = File.Exists(manifest),
+            addin_locked = AddinLocked(),
+            compatibility_warning = CompatibilityWarning
+        };
+    }
+
+    private bool AddinLocked()
+    {
+        string path = Path.Combine(directory, "RevitMCP.Addin.dll");
+        if (!File.Exists(path)) return false;
+        try
+        {
+            // Image-mapped DLLs in Revit allow read-only opens after mapping,
+            // so probe ReadWrite without writing to detect live Revit locks.
+            using var probe = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            return false;
+        }
+        catch (IOException)
+        {
+            return true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return true;
+        }
+    }
+
+    private bool IsForeignOrCorrupt()
+    {
+        try
+        {
+            if (!File.Exists(receipt) || File.ReadAllText(receipt) != AddinId) return true;
+            if (!File.Exists(manifest)) return false;
+            var addin = XElement.Load(manifest).Element("AddIn");
+            if (addin == null) return true;
+            return addin.Element("AddInId")?.Value != AddinId ||
+                addin.Element("Assembly")?.Value != Path.Combine(directory, "RevitMCP.Addin.dll");
+        }
+        catch (Exception)
+        {
+            return true;
+        }
+    }
+
+    private bool HasOrphanedInstallationFiles()
+    {
+        if (Directory.Exists(directory))
+        {
+            try
+            {
+                using var zip = OpenPackage();
+                if (zip.Entries.Any(entry => File.Exists(Path.Combine(directory, entry.Name)))) return true;
+            }
+            catch (Exception) { }
+        }
+        if (!File.Exists(manifest)) return false;
+        try
+        {
+            var addin = XElement.Load(manifest).Element("AddIn");
+            if (addin == null) return false;
+            return addin.Element("AddInId")?.Value == AddinId ||
+                addin.Element("Assembly")?.Value == Path.Combine(directory, "RevitMCP.Addin.dll");
+        }
+        catch (Exception)
+        {
+            return true;
+        }
+    }
 
     private XElement Manifest() => new("RevitAddIns",
         new XElement("AddIn", new XAttribute("Type", "Application"),
@@ -120,7 +248,7 @@ internal sealed class Installation
             if (!File.Exists(path)) continue;
             if ((File.GetAttributes(path) & (FileAttributes.ReadOnly | FileAttributes.ReparsePoint)) != 0)
                 throw new IOException($"Setup cannot replace a read-only file or link at {path}.");
-            using var check = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None);
+            using var check = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
         }
 
         string suffix = "." + Guid.NewGuid().ToString("N");

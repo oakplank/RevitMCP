@@ -14,9 +14,9 @@ internal static class ConnectionCheck
         """;
 
     internal static async Task<string> RunAsync(string command, AccessMode access, bool compact, bool preview,
-        CancellationToken stop)
+        CancellationToken stop, int? pid = null)
     {
-        if (preview && access != AccessMode.Code) throw new InvalidOperationException("Select the C# access mode to test a script.");
+        if (preview && access == AccessMode.ReadOnly) throw new InvalidOperationException("Inspect only cannot run a write check.");
         var utf8 = new UTF8Encoding(false);
         var start = new ProcessStartInfo(command)
         {
@@ -24,7 +24,7 @@ internal static class ConnectionCheck
             RedirectStandardInput = true, StandardInputEncoding = utf8,
             RedirectStandardOutput = true, StandardOutputEncoding = utf8
         };
-        foreach (var flag in Target.LaunchArgs(access, compact)) start.ArgumentList.Add(flag);
+        foreach (var flag in Target.LaunchArgs(access, compact, pid)) start.ArgumentList.Add(flag);
         using var bridge = Process.Start(start) ?? throw new IOException("Could not start the installed bridge.");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
         var token = deadline.Token;
@@ -53,17 +53,21 @@ internal static class ConnectionCheck
         }
         try
         {
-            await Request("initialize", new { protocolVersion = "2025-11-25", capabilities = new { },
+            var initialization = await Request("initialize", new { protocolVersion = "2025-11-25", capabilities = new { },
                 clientInfo = new { name = "RevitMCP Setup", version = "1" } });
             await bridge.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}""");
             var tools = (await Request("tools/list", new { })).GetProperty("tools")
                 .EnumerateArray().Select(t => t.GetProperty("name").GetString()).ToHashSet();
-            if (!tools.Contains("get_revit_project_info") || !tools.Contains("list_levels") ||
+            if (!initialization.GetProperty("serverInfo").GetProperty("version").ValueEquals(Target.Version) ||
+                !tools.Contains("get_revit_project_info") || !tools.Contains("list_levels") ||
                 tools.Contains("execute_revit_code") != (access == AccessMode.Code) ||
-                tools.Contains("build_house") != (access != AccessMode.ReadOnly) ||
+                tools.Contains("commit_bim_edit") != (access != AccessMode.ReadOnly) ||
+                !tools.Contains(compact ? "bim_project" : "get_revit_diagnostics") ||
                 !tools.Contains(compact ? "bim_schedules" : "list_schedules"))
                 throw new InvalidOperationException("The installed tools do not match the selected settings. Run Update or repair.");
-            return await VerifyAsync(Call, preview);
+            return preview && access == AccessMode.Model
+                ? await VerifyEditsAsync(Call, compact)
+                : await VerifyAsync(Call, preview);
         }
         catch (OperationCanceledException) when (!stop.IsCancellationRequested)
         {
@@ -77,6 +81,25 @@ internal static class ConnectionCheck
             try { await bridge.WaitForExitAsync(grace.Token); }
             catch (OperationCanceledException) { if (!bridge.HasExited) bridge.Kill(); }
         }
+    }
+
+    // Use the same diagnostic as an MCP client. This opens and rolls back an
+    // empty transaction. It does not change the model or request script trust.
+    internal static async Task<string> VerifyEditsAsync(Func<string, object, Task<JsonElement>> call, bool compact)
+    {
+        var before = await call("get_revit_project_info", new { });
+        string? document = before.GetProperty("document_id").GetString();
+        if (string.IsNullOrEmpty(document) || before.GetProperty("is_read_only").GetBoolean())
+            throw new InvalidOperationException("Open a writable document to test edit access.");
+        const string operation = "get_revit_diagnostics";
+        var input = new { check_write_context = true };
+        var result = compact
+            ? await call("bim_project", new { operation, input })
+            : await call(operation, input);
+        if (!result.GetProperty("project").GetProperty("document_id").ValueEquals(document) ||
+            !result.GetProperty("editable").GetBoolean() || !result.GetProperty("write_probe").ValueEquals("rolled_back"))
+            throw new InvalidOperationException("Could not confirm edit access. Finish any active Revit command and check the open document.");
+        return $"Edit check passed in {before.GetProperty("document_title").GetString()}. Revit rolled back an empty transaction.";
     }
 
     internal static async Task<string> VerifyAsync(Func<string, object, Task<JsonElement>> call, bool preview)

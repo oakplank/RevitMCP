@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace RevitMCP.Setup;
 
 internal static class Program
@@ -13,22 +15,47 @@ internal static class Program
                 Application.Run(new SetupForm(new Installation()));
                 return 0;
             }
-            if (args is ["--check"])
+            if (args is ["--version"])
             {
-                var installed = new Installation();
-                installed.CheckInstallation();
-                Console.WriteLine(ConnectionCheck.RunAsync(installed.Command, AccessMode.ReadOnly, true, false, CancellationToken.None)
-                    .GetAwaiter().GetResult());
+                Console.WriteLine(JsonSerializer.Serialize(new
+                {
+                    version = Target.Version,
+                    revit_year = Target.Year,
+                    product = Installation.Product
+                }));
                 return 0;
             }
-            if (args is not (["--install" or "--uninstall" or "--verify"] or
-                             ["--install" or "--uninstall" or "--verify", "--root", _]))
+            int? pid = null;
+            if (args is ["--check" or "--check-edit", .., "--pid", var raw] &&
+                int.TryParse(raw, out var process) && process > 0)
+            {
+                pid = process;
+                args = args[..^2];
+            }
+            if (args is not ([_] or [_, "--root", _]) ||
+                args[0] is not ("--install" or "--uninstall" or "--verify" or "--check" or "--check-edit" or "--status"))
             {
                 Console.Error.WriteLine($"Usage: {Path.GetFileName(Environment.ProcessPath)} " +
-                    "(--install | --uninstall | --verify) [--root <absolute path>] or --check");
+                    "(--install | --uninstall | --verify | --check | --check-edit | --status) [--root <absolute path>] " +
+                    "[--pid <Revit PID> for --check or --check-edit]");
+                Console.Error.WriteLine($"       {Path.GetFileName(Environment.ProcessPath)} --version");
                 return 2;
             }
             var target = new Installation(args.Length == 3 ? args[2] : null);
+            if (args[0] == "--status")
+            {
+                Console.WriteLine(JsonSerializer.Serialize(target.StatusReport(),
+                    new JsonSerializerOptions { WriteIndented = true }));
+                return 0;
+            }
+            if (args[0] is "--check" or "--check-edit")
+            {
+                target.CheckInstallation();
+                bool edit = args[0] == "--check-edit";
+                Console.WriteLine(ConnectionCheck.RunAsync(target.Command, edit ? AccessMode.Model : AccessMode.ReadOnly,
+                    true, edit, CancellationToken.None, pid).GetAwaiter().GetResult());
+                return 0;
+            }
             if (args[0] == "--verify")
             {
                 target.CheckInstallation();
@@ -63,6 +90,7 @@ internal sealed class SetupForm : Form
     private readonly CancellationTokenSource closing = new();
     private readonly ComboBox access = new() { DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly Label accessHint = new();
+    private readonly Label testHint = new();
     private AccessMode SelectedAccess => access.SelectedIndex switch
     {
         1 => AccessMode.Model,
@@ -74,7 +102,7 @@ internal sealed class SetupForm : Form
     public SetupForm(Installation target)
     {
         this.target = target;
-        Text = $"RevitMCP Setup  {typeof(SetupForm).Assembly.GetName().Version!.ToString(3)}";
+        Text = $"RevitMCP Setup  {Target.Version}";
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
@@ -107,8 +135,7 @@ internal sealed class SetupForm : Form
         Place(copyJson, 24, 354, 158, 34);
         Place(copyCodex, 192, 354, 178, 34);
         Place(new Label { Text = "Verify in Revit", Font = new Font(Font, FontStyle.Bold) }, 24, 411, 504, 22);
-        Place(new Label { Text = "Check the connection or test C# in a new, unsaved project." },
-            24, 436, 526, 24);
+        Place(testHint, 24, 436, 526, 28);
         Place(check, 24, 471, 158, 34);
         Place(preview, 192, 471, 178, 34);
         var close = new Button { Text = "Close", DialogResult = DialogResult.Cancel };
@@ -141,18 +168,29 @@ internal sealed class SetupForm : Form
         catch (Exception)
         {
             copyJson.Enabled = copyCodex.Enabled = check.Enabled = preview.Enabled = false;
-            status.Text = "This installation differs from Setup. Close Revit and your MCP client, then choose Update or repair before connecting.";
+            string? installedVersion = target.InstalledVersion;
+            status.Text = installedVersion != null && installedVersion != Target.Version
+                ? $"Installed {installedVersion}; this setup upgrades to {Target.Version}. Close Revit and choose Update or repair."
+                : "This installation differs from Setup. Close Revit and your MCP client, then choose Update or repair before connecting.";
             return false;
         }
     }
 
     private void RefreshAccess()
     {
-        preview.Enabled = check.Enabled && SelectedAccess == AccessMode.Code;
+        preview.Visible = SelectedAccess != AccessMode.ReadOnly;
+        preview.Enabled = check.Enabled && SelectedAccess != AccessMode.ReadOnly;
+        preview.Text = SelectedAccess == AccessMode.Code ? "Test C# preview" : "Test edit access";
+        testHint.Text = SelectedAccess switch
+        {
+            AccessMode.ReadOnly => "Check the active Revit version and project name.",
+            AccessMode.Model => "Check edit access without changing the open project.",
+            _ => "Use a new, unsaved project to test C# with a temporary level."
+        };
         accessHint.Text = SelectedAccess switch
         {
-            AccessMode.ReadOnly => "Read model data and check plans. House building and C# are disabled.",
-            AccessMode.Model => "Read data and preview houses. Review each build in Revit. C# is disabled.",
+            AccessMode.ReadOnly => "Read model data and capture views. This client cannot edit the model or run C#.",
+            AccessMode.Model => "Approve BIM edits in Revit. Switching views and selecting elements take effect immediately. C# is disabled.",
             _ => "C# runs with your Windows permissions. Review each script in Revit. A preview cannot undo file or network changes."
         };
     }
@@ -165,8 +203,11 @@ internal sealed class SetupForm : Form
         access.Enabled = compact.Enabled = !busy;
         uninstall.Enabled = copyJson.Enabled = copyCodex.Enabled = check.Enabled = installed && !busy;
         RefreshAccess();
+        string? installedVersion = installed ? target.InstalledVersion : null;
         status.Text = installed
-            ? $"Installed for this Windows account. Open a project in Revit {Target.Year} and allow RevitMCP to load. Restart Revit after an update."
+            ? installedVersion != null && installedVersion != Target.Version
+                ? $"Installed {installedVersion}; this setup upgrades to {Target.Version}. Close Revit and choose Update or repair."
+                : $"Installed for this Windows account. Open a project in Revit {Target.Year} and allow RevitMCP to load. Restart Revit after an update."
             : target.CompatibilityWarning ?? "Install for this Windows account. Your existing MCP client settings stay in place.";
         AcceptButton = installed ? CancelButton : install;
     }
@@ -175,11 +216,11 @@ internal sealed class SetupForm : Form
     {
         var mode = SelectedAccess;
         bool grouped = compact.Checked;
-        if (runPreview && mode != AccessMode.Code) return;
+        if (runPreview && mode == AccessMode.ReadOnly) return;
         RefreshState(busy: true);
-        status.Text = runPreview
-            ? "Review the 18 ft test level in Revit. Choose Preview once within two minutes. Leave trust unchecked."
-            : "Checking installed files and connecting to Revit…";
+        status.Text = !runPreview ? "Checking installed files and connecting to Revit…"
+            : mode == AccessMode.Model ? "Checking edit access in the active project…"
+            : "Review the 18 ft test level in Revit. Choose Preview once within two minutes. Leave trust unchecked.";
         string result;
         try
         {
