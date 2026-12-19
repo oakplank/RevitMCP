@@ -1,11 +1,15 @@
 namespace RevitMCP.Addin;
 
-// A geometric check for a single leaf, independent of FamilyInstance flip flags.
-// All input coordinates are plan coordinates in feet, including the arc samples.
+// Geometric checks for single- and equal-leaf double-door swings, independent of
+// FamilyInstance flip flags. All input coordinates are plan coordinates in feet.
 internal sealed record HouseSwing(string Hinge, string Swing, PlanPoint Pivot, PlanPoint Closed,
     PlanPoint Midpoint, PlanPoint Open, double Radius, double Sweep)
 {
     internal static HouseSwing? Inspect(PlanDoor door, PlanWall wall, PlanPoint pivot,
+        PlanPoint first, PlanPoint middle, PlanPoint last, double radius, double sweep) =>
+        InspectLeaf(door, wall, door.LeafWidth, pivot, first, middle, last, radius, sweep);
+
+    internal static HouseSwing? InspectLeaf(PlanDoor door, PlanWall wall, double leafWidth, PlanPoint pivot,
         PlanPoint first, PlanPoint middle, PlanPoint last, double radius, double sweep)
     {
         // A symbol can also contain handles, panels and trim. Require a jamb
@@ -14,9 +18,9 @@ internal sealed record HouseSwing(string Hinge, string Swing, PlanPoint Pivot, P
         var u = wall.Direction();
         var delta = pivot - wall.At(door.At);
         double along = delta.Dot(u);
-        if (Math.Abs(Math.Abs(along) - door.Width / 2) > door.Width * 0.1
-            || Math.Abs(delta.Dot(u.Left())) > wall.Thickness / 2 + door.Width * 0.05
-            || radius < 0.8 * door.Width || radius > 1.05 * door.Width
+        if (Math.Abs(Math.Abs(along) - door.Width / 2) > leafWidth * 0.1
+            || Math.Abs(delta.Dot(u.Left())) > wall.Thickness / 2 + leafWidth * 0.05
+            || radius < 0.8 * leafWidth || radius > 1.05 * leafWidth
             || sweep < Math.PI / 6 || sweep > Math.PI + 1e-6) return null;
         var toLatch = u * (along < 0 ? 1 : -1);
         var closed = first;
@@ -27,6 +31,11 @@ internal sealed record HouseSwing(string Hinge, string Swing, PlanPoint Pivot, P
         if (Math.Abs(side) < 0.15 * radius) return null;
         return new(along < 0 ? "start" : "end", side > 0 ? "left" : "right", pivot, closed, middle, open, radius, sweep);
     }
+}
+
+internal sealed record HouseDoubleSwing(HouseSwing Start, HouseSwing End)
+{
+    public string Swing => Start.Swing;
 }
 
 internal readonly record struct HouseDoorAxes(bool HingeAlongHand, bool SwingAlongFacing)
@@ -51,5 +60,21 @@ internal readonly record struct HouseDoorAxes(bool HingeAlongHand, bool SwingAlo
             || (door.SwingAlongFacing.HasValue && door.SwingAlongFacing != measured.SwingAlongFacing))
             throw new InvalidOperationException($"{label} The plan-view arc contradicts the supplied calibration.");
         return measured;
+    }
+
+    internal static HouseDoorAxes ResolveDouble(PlanDoor door, HouseDoubleSwing? pair, bool facingLeft)
+    {
+        string label = $"Double door '{door.Id}' type {door.TypeId}.";
+        if (pair == null)
+        {
+            if (door.SwingAlongFacing is not bool facing)
+                throw new InvalidOperationException($"{label} No matching double-leaf swing arcs. Use a floor plan displaying both swings " +
+                    "or supply a verified swing_along_facing value.");
+            return new(door.HingeAlongHand ?? false, facing);
+        }
+        bool swingAlongFacing = facingLeft == (pair.Swing == "left");
+        if (door.SwingAlongFacing.HasValue && door.SwingAlongFacing != swingAlongFacing)
+            throw new InvalidOperationException($"{label} The plan-view swing arcs contradict the supplied swing_along_facing calibration.");
+        return new(door.HingeAlongHand ?? false, swingAlongFacing);
     }
 }

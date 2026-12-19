@@ -15,6 +15,14 @@ internal static class WorkingView
             : view;
     }
 
+    // Rolling back a group can clear Revit's selected elements, even for a
+    // read-only image export. Restore only the original document's selection.
+    internal static void RestoreSelection(UIDocument ui, long[] ids)
+    {
+        if (ids.Length != 0 && ui.Document.IsValidObject)
+            ui.Selection.SetElementIds(ids.Select(id => new ElementId(id)).ToArray());
+    }
+
     internal static View Require(UIDocument ui) => Current(ui)
         ?? throw new InvalidOperationException("Activate a drawing view in the open document.");
 }

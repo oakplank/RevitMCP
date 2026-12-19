@@ -64,7 +64,7 @@ internal sealed class RevitLink(int? selectedPid) : IDisposable
             candidate.Dispose();
             target.Dispose();
             token.ThrowIfCancellationRequested();
-            throw new IOException($"Could not reach the native add-in. Check that RevitMCP is loaded in Revit {Target.Year}, both apps run as the same user, and no load dialog is waiting.", ex);
+            throw new IOException($"Cannot reach RevitMCP {Target.Version} in Revit {Target.Year}. After an update, restart Revit and the MCP client. Check that the add-in loaded under the same Windows account.", ex);
         }
     }
 
@@ -87,7 +87,10 @@ internal sealed class RevitLink(int? selectedPid) : IDisposable
         {
             Dispose();
             lost = true;
-            throw new IOException("Revit connection ended during a request. Outcome unknown. Restart the MCP server and inspect the model before retrying.", ex);
+            string message = request.Name == "get_revit_project_info"
+                ? "Revit disconnected during the project check. Check the installed version, restart Revit and reconnect the MCP client."
+                : "Revit connection ended during a request. Outcome unknown. Restart the MCP server and inspect the model before retrying.";
+            throw new IOException(message, ex);
         }
     }
 

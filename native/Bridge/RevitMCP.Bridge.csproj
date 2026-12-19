@@ -8,6 +8,5 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.WindowsDesktop.App" />
     <Compile Include="..\Shared\*.cs" Link="Shared\%(Filename)%(Extension)" />
-    <InternalsVisibleTo Include="RevitMCP.Tests" />
   </ItemGroup>
 </Project>

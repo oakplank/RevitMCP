@@ -41,31 +41,53 @@ internal static partial class ModelTools
         var view = args.TryGetProperty("view_id", out var value) ? new ElementId(ParseId(value)) : null;
         if (view != null && !FilteredElementCollector.IsViewValidForElementIteration(doc, view))
             throw new ArgumentException($"Cannot collect elements from view {view.Value}.");
-        var collector = view == null ? new FilteredElementCollector(doc) : new FilteredElementCollector(doc, view);
+        var subset = Ids(args, "linked_element_ids").Select(i => new ElementId(i)).Distinct().ToArray();
+        if (subset.FirstOrDefault(i => doc.GetElement(i) == null) is { } missing)
+            throw new ArgumentException($"Element {missing.Value} does not exist in the selected link.");
+        var collector = view != null ? new FilteredElementCollector(doc, view) : subset.Length > 0
+            ? new FilteredElementCollector(doc, subset) : new FilteredElementCollector(doc);
         collector.OfCategoryId(category).WhereElementIsNotElementType();
         if (level != null) collector.WherePasses(new ElementLevelFilter(level));
-        return collector;
+        try
+        {
+            Scope(doc, args, collector);
+            return collector;
+        }
+        catch { collector.Dispose(); throw; }
     }
 
-    private static object Filter(Document doc, JsonElement args, CancellationToken token)
+    private static object Filter(Document doc, JsonElement args, CancellationToken token, BimSession session)
+    {
+        var matches = MatchingIds(doc, args, token, out var source);
+        return SetPage(session, matches, args, source, token);
+    }
+
+    private static IReadOnlyList<ElementId> MatchingIds(Document doc, JsonElement args, CancellationToken token, out string source)
     {
         using var collector = Instances(doc, args);
-        if (!args.TryGetProperty("where", out var where))
-            return Elements(doc, collector.ToElementIds().OrderBy(id => id.Value).ToArray(), args);
+        var tests = Conditions(doc, args);
+        bool grouped = args.TryGetProperty("where", out var where);
+        source = Text(args, "category_name")!;
+        if (tests == null && !grouped)
+            return collector.ToElementIds().OrderBy(id => id.Value).ToArray();
 
-        var parameter = Text(where, "parameter_name")!;
-        var state = Text(where, "state")!;
-        var value = where.TryGetProperty("value", out var field) ? field.GetString() : null;
-        var expected = new GroupKey(state, value);
-        var classify = Classifier(doc, "parameter", parameter);
+        Func<Element, GroupKey>? classify = null;
+        GroupKey expected = default;
+        if (grouped)
+        {
+            var parameter = Text(where, "parameter_name")!;
+            source += " / " + parameter;
+            expected = new GroupKey(Text(where, "state")!, where.TryGetProperty("value", out var field) ? field.GetString() : null);
+            classify = Classifier(doc, "parameter", parameter);
+        }
         var matches = new List<ElementId>();
         foreach (Element element in collector)
         {
             token.ThrowIfCancellationRequested();
-            if (classify(element) == expected) matches.Add(element.Id);
+            if ((tests == null || tests(element)) && (classify == null || classify(element) == expected)) matches.Add(element.Id);
         }
         matches.Sort((a, b) => a.Value.CompareTo(b.Value));
-        return Elements(doc, matches, args);
+        return matches;
     }
 
     private static string TypeName(ElementType type)
@@ -90,13 +112,14 @@ internal static partial class ModelTools
         var result = Page(args, "family_types", types, t => new
         {
             symbol_id = t.Id.Value, category = t.Category.Name, family_name = t.FamilyName,
-            type_name = TypeName(t), revit_class = t.GetType().Name
+            type_name = TypeName(t), revit_class = t.GetType().Name,
+            placement = (t as FamilySymbol)?.Family.FamilyPlacementType.ToString(), wall_kind = (t as WallType)?.Kind.ToString()
         }, 150);
         result["truncated"] = result["has_more"];
         return result;
     }
 
-    private static object Elements(Document doc, IReadOnlyList<ElementId> ids, JsonElement args, bool details = false)
+    private static Dictionary<string, object?> Elements(Document doc, IReadOnlyList<ElementId> ids, JsonElement args, bool details = false)
     {
         var names = Names(args, "parameter_names");
         var types = new Dictionary<long, ElementType?>();
@@ -116,21 +139,38 @@ internal static partial class ModelTools
                 ["type_id"] = type?.Id.Value, ["type_name"] = type == null ? null : TypeName(type),
                 ["family_name"] = type?.FamilyName, ["level_id"] = IdValue(element.LevelId)
             };
+            bool phased = (details || element is Wall) && element.HasPhases();
+            if (details || element is Wall) row["has_phase_parameters"] = phased;
+            if (args.TryGetProperty("phase_id", out var phase))
+                row["phase_status"] = element.GetPhaseStatus(new ElementId(ParseId(phase))).ToString();
             if (details)
             {
                 row["unique_id"] = element.UniqueId;
+                row["workset_id"] = doc.IsWorkshared && element.WorksetId != WorksetId.InvalidWorksetId
+                    ? element.WorksetId.IntegerValue : null;
+                row["design_option_id"] = element.DesignOption?.Id.Value;
+                if (phased)
+                {
+                    row["created_phase_id"] = IdValue(element.CreatedPhaseId);
+                    row["demolished_phase_id"] = IdValue(element.DemolishedPhaseId);
+                }
                 row["revit_class"] = element.GetType().Name;
                 row["host_id"] = (element as FamilyInstance)?.Host?.Id.Value;
                 row["location_ft"] = Location(element);
                 if (element is FamilyInstance instance && instance.Location is LocationPoint)
                 {
                     // A flip changes these axes without moving the insertion point.
+                    row["hand_flipped"] = instance.HandFlipped;
+                    row["facing_flipped"] = instance.FacingFlipped;
+                    row["mirrored"] = instance.Mirrored;
+                    row["can_flip_hand"] = instance.CanFlipHand;
+                    row["can_flip_facing"] = instance.CanFlipFacing;
                     row["hand_axis"] = instance.HandOrientation is XYZ hand ? Point(hand) : null;
                     row["facing_axis"] = instance.FacingOrientation is XYZ facing ? Point(facing) : null;
                 }
                 if (element is Room room) row["room"] = RoomInfo(room);
             }
-            if (details || names.Length > 0) row["typed_properties"] = Parameters(element, type, names);
+            if (details || names.Length > 0) row["typed_properties"] = Parameters(element, type, names, Flag(args, "populated_only"));
             return row;
         }
         return Page(args, "elements", ids, Describe, details && names.Length == 0 ? 10 : 100);
@@ -145,7 +185,7 @@ internal static partial class ModelTools
         _ => null
     };
 
-    private static object CurveInfo(Curve curve)
+    private static Dictionary<string, object?> CurveInfo(Curve curve)
     {
         var info = new Dictionary<string, object?> { ["curve"] = curve.GetType().Name };
         if (curve.IsBound)
@@ -191,18 +231,32 @@ internal static partial class ModelTools
 
     private static IList<Parameter> FindParameter(Element owner, string name)
     {
+        if (name.StartsWith("id:", StringComparison.OrdinalIgnoreCase) && long.TryParse(name.AsSpan(3), out var id))
+            return owner.Parameters.Cast<Parameter>().Where(p => p.Id.Value == id).ToArray();
+        if (Guid.TryParse(name, out var guid))
+            return Owned(owner.get_Parameter(guid));
         if (Enum.TryParse<BuiltInParameter>(name, out var key) && Enum.IsDefined(key))
-            return owner.get_Parameter(key) is { } parameter ? [parameter] : [];
+            return Owned(owner.get_Parameter(key));
         return owner.GetParameters(name);
+
+        // Revit can return an empty instance proxy for a type parameter such
+        // as DOOR_WIDTH. Only a real blank on this owner hides the type value.
+        IList<Parameter> Owned(Parameter? field)
+        {
+            if (field == null) return [];
+            if (field.HasValue) return [field];
+            return owner.Parameters.Cast<Parameter>().Where(p => p.Id == field.Id).ToArray();
+        }
     }
 
-    private static Dictionary<string, object?> Parameters(Element element, ElementType? type, string[] names)
+    private static Dictionary<string, object?> Parameters(Element element, ElementType? type, string[] names, bool populated = false)
     {
         var result = new Dictionary<string, object?>();
         if (names.Length == 0)
         {
             foreach (var group in element.Parameters.Cast<Parameter>().GroupBy(p => p.Definition.Name))
-                result[group.Key] = ParameterValues(group, element is ElementType);
+                if (!populated || ParameterGroup(group.ToArray()).State != "blank")
+                    result[group.Key] = ParameterValues(group, element is ElementType);
             return result;
         }
         foreach (string name in names)
@@ -210,7 +264,8 @@ internal static partial class ModelTools
             var found = FindParameter(element, name);
             bool fromType = element is ElementType || (found.Count == 0 && type != null);
             if (found.Count == 0 && type != null && element is not ElementType) found = FindParameter(type, name);
-            result[name] = ParameterValues(found, fromType);
+            if (!populated || ParameterGroup(found).State is not ("blank" or "missing"))
+                result[name] = ParameterValues(found, fromType);
         }
         return result;
     }
@@ -219,14 +274,7 @@ internal static partial class ModelTools
     {
         var matches = parameters.Select(p =>
         {
-            object? raw = !p.HasValue ? null : p.StorageType switch
-            {
-                StorageType.Double => p.AsDouble(),
-                StorageType.Integer => p.AsInteger(),
-                StorageType.String => p.AsString(),
-                StorageType.ElementId => p.AsElementId().Value,
-                _ => null
-            };
+            var raw = Raw(p);
             return new
             {
                 parameter_id = p.Id.Value, source = fromType ? "type" : "instance",

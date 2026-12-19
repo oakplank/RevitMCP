@@ -8,21 +8,26 @@ internal static class Program
 {
     private static readonly string Help = $"""
         RevitMCP for Revit {Target.Year}
-          RevitMCP.exe --stdio [--pid 1234] [--read-only | --no-code | --allow-code] [--compact | --direct]
+          RevitMCP.exe --stdio [--pid 1234] [--read-only | --no-code | --allow-code] [--compact | --direct] [--notes]
           RevitMCP.exe --stdio --auto-build <document_id> [--compact | --direct]
+          RevitMCP.exe --stdio --auto-edit <document_id> [--compact | --direct]
           RevitMCP.exe --doctor [--pid 1234]
           RevitMCP.exe --build-sample <document_id>
-          RevitMCP.exe --config [--pid 1234] [--read-only | --no-code | --allow-code] [--compact | --direct]
+          RevitMCP.exe --config [--pid 1234] [--read-only | --no-code | --allow-code] [--compact | --direct] [--notes]
           RevitMCP.exe --check-plan plan.json [--png review.png]
+          RevitMCP.exe --version
 
         Use --stdio in your MCP client. Use --doctor to test the connection.
         --build-sample places Alder Bend immediately in the named empty, unsaved project. One Undo step.
-        --read-only omits C# execution and house building in this server process.
-        --no-code keeps reviewed house building and disables C# in this process.
+        --read-only omits edits, UI changes and C# in this server process.
+        --no-code keeps reviewed model edits and disables C# in this process.
+        --auto-edit permits typed BIM commits for one open document without a popup.
+        It requires a preview token, disables C# and never authorizes build_house.
         --auto-build accepts one typed commit attempt in the named empty unsaved project.
         It requires a fresh preview and disables C#. Get the current ID with --doctor.
         --allow-code exposes C# with Revit review. This flag never grants trust.
-        --compact groups BIM reads by topic. --direct lists each operation.
+        --notes enables local encrypted project and user notes. Session notes need no flag.
+        --compact groups BIM operations by topic. --direct lists each operation.
         --config defaults to --no-code --compact. Existing bare --stdio clients keep
         direct tools and reviewed C# for compatibility.
         """;
@@ -31,12 +36,24 @@ internal static class Program
     {
         Console.OutputEncoding = new UTF8Encoding(false);
         int? pid = null;
-        string? autoBuild = null;
+        string? autoBuild = null, autoEdit = null;
+        bool notes = false;
         AccessMode? access = null;
         bool? compact = null;
         string? mode = null;
         try
         {
+            if (args is ["--version"])
+            {
+                string product = Target.Year == 2025 ? "Revit 2025 (.NET 8)" : $"Revit {Target.Year}";
+                Console.WriteLine(JsonSerializer.Serialize(new
+                {
+                    version = Target.Version,
+                    revit_year = Target.Year,
+                    product
+                }));
+                return 0;
+            }
             if (args is ["--build-sample", var id])
             {
                 using var sampleLink = new RevitLink(SamplePid(id));
@@ -69,6 +86,12 @@ internal static class Program
                     case "--config" or "--doctor" or "--stdio" when mode == null:
                         mode = args[i];
                         break;
+                    case "--notes" when !notes:
+                        notes = true;
+                        break;
+                    case "--auto-edit" when autoEdit == null && i + 1 < args.Length:
+                        autoEdit = args[++i];
+                        break;
                     case "--auto-build" when autoBuild == null && i + 1 < args.Length:
                         autoBuild = args[++i];
                         break;
@@ -91,6 +114,15 @@ internal static class Program
                         throw new ArgumentException(Help);
                 }
             }
+            if (notes && mode is not ("--stdio" or "--config")) throw new ArgumentException(Help);
+            if (autoEdit != null)
+            {
+                int target = SamplePid(autoEdit);
+                if (mode != "--stdio" || autoBuild != null || (pid != null && pid != target) || access is AccessMode.Code or AccessMode.ReadOnly)
+                    throw new ArgumentException("Use --stdio --auto-edit <document_id> alone, with C# disabled.");
+                pid = target;
+                access = AccessMode.Model;
+            }
             if (autoBuild != null)
             {
                 int target = SamplePid(autoBuild);
@@ -101,7 +133,8 @@ internal static class Program
             }
             if (mode == "--config")
             {
-                var entry = new { command = Environment.ProcessPath, args = Target.LaunchArgs(access ?? AccessMode.Model, compact ?? true, pid) };
+                var flags = Target.LaunchArgs(access ?? AccessMode.Model, compact ?? true, pid);
+                var entry = new { command = Environment.ProcessPath, args = notes ? flags.Append("--notes").ToArray() : flags };
                 Console.WriteLine(JsonSerializer.Serialize(new
                 {
                     mcpServers = new Dictionary<string, object> { [Target.ServerName] = entry }
@@ -124,7 +157,7 @@ internal static class Program
             }
 
             if (mode == null && !Console.IsInputRedirected) { Console.WriteLine(Help); return 0; }
-            var server = new McpServer(link.CallAsync, access ?? AccessMode.Code, pid, compact ?? false, autoBuild);
+            var server = new McpServer(link.CallAsync, access ?? AccessMode.Code, pid, compact ?? false, autoBuild, autoEdit, notes);
             await server.RunAsync(Console.OpenStandardInput(), Console.OpenStandardOutput());
             return 0;
         }
@@ -138,8 +171,17 @@ internal static class Program
     internal static int SamplePid(string id)
     {
         int separator = id.IndexOf('-');
-        if (separator <= 0 || !int.TryParse(id.AsSpan(0, separator), out int pid) || pid <= 0 ||
-            !int.TryParse(id.AsSpan(separator + 1), out int hash) || id != $"{pid}-{hash}")
+        if (separator <= 0 || !int.TryParse(id.AsSpan(0, separator), out int pid) || pid <= 0)
+            throw new ArgumentException("Use the document_id returned by --doctor.");
+        var suffix = id.AsSpan(separator + 1);
+        if (id.AsSpan(0, separator).ToString() != pid.ToString())
+            throw new ArgumentException("Use the document_id returned by --doctor.");
+        bool isHexNonce = suffix.Length == 16;
+        if (isHexNonce)
+            foreach (char c in suffix)
+                if (c is not ((>= '0' and <= '9') or (>= 'A' and <= 'F'))) { isHexNonce = false; break; }
+        bool isSignedHash = !isHexNonce && int.TryParse(suffix, out int hash) && id == $"{pid}-{hash}";
+        if (!isHexNonce && !isSignedHash)
             throw new ArgumentException("Use the document_id returned by --doctor.");
         return pid;
     }

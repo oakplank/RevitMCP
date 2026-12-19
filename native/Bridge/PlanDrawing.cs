@@ -45,15 +45,19 @@ internal static class PlanDrawing
 
     private static IEnumerable<PlanPoint> SwingBounds(PlanDoor door, PlanWall wall)
     {
-        var pivot = door.Pivot(wall);
-        var closed = door.Closed(wall) - pivot;
-        var open = door.Open(wall) - pivot;
-        yield return pivot;
-        yield return pivot + closed;
-        yield return pivot + open;
-        // On a diagonal wall the arc can extend beyond both leaf tips.
-        if (closed.X * open.X > 0) yield return new(pivot.X + Math.Sign(open.X) * door.Width, pivot.Y);
-        if (closed.Y * open.Y > 0) yield return new(pivot.X, pivot.Y + Math.Sign(open.Y) * door.Width);
+        double radius = door.LeafWidth;
+        foreach (string leaf in door.Leaves())
+        {
+            var pivot = door.Pivot(wall, leaf);
+            var closed = door.Closed(wall, leaf) - pivot;
+            var open = door.Open(wall, leaf) - pivot;
+            yield return pivot;
+            yield return pivot + closed;
+            yield return pivot + open;
+            // On a diagonal wall the arc can extend beyond both leaf tips.
+            if (closed.X * open.X > 0) yield return new(pivot.X + Math.Sign(open.X) * radius, pivot.Y);
+            if (closed.Y * open.Y > 0) yield return new(pivot.X, pivot.Y + Math.Sign(open.Y) * radius);
+        }
     }
 
     private static void DrawStory(Bitmap canvas, HousePlan p, PlanStory? story,
@@ -248,16 +252,22 @@ internal static class PlanDrawing
         foreach (var d in p.Doors)
         {
             var wall = hosts[d.Wall];
-            var a = XY(d.Pivot(wall));
-            var b = XY(d.Closed(wall));
-            var c = XY(d.Open(wall));
-            float r = (float)(scale * d.Width);
-            float start = (float)(Math.Atan2(b.Y - a.Y, b.X - a.X) * 180 / Math.PI);
-            float turn = (b.X - a.X) * (c.Y - a.Y) - (b.Y - a.Y) * (c.X - a.X);
-            g.DrawArc(arc, a.X - r, a.Y - r, 2 * r, 2 * r, start, turn < 0 ? -90 : 90);
-            g.DrawLine(door, a, c);
-            g.FillEllipse(brass, a.X - 5, a.Y - 5, 10, 10);
-            Label(d.Id, XY(d.Pivot(wall) * .4 + d.Closed(wall) * .3 + d.Open(wall) * .3), small, teal);
+            float r = (float)(scale * d.LeafWidth);
+            foreach (string leaf in d.Leaves())
+            {
+                var a = XY(d.Pivot(wall, leaf));
+                var b = XY(d.Closed(wall, leaf));
+                var c = XY(d.Open(wall, leaf));
+                float start = (float)(Math.Atan2(b.Y - a.Y, b.X - a.X) * 180 / Math.PI);
+                float turn = (b.X - a.X) * (c.Y - a.Y) - (b.Y - a.Y) * (c.X - a.X);
+                g.DrawArc(arc, a.X - r, a.Y - r, 2 * r, 2 * r, start, turn < 0 ? -90 : 90);
+                g.DrawLine(door, a, c);
+                g.FillEllipse(brass, a.X - 5, a.Y - 5, 10, 10);
+            }
+            var labelPoint = d.IsDouble
+                ? wall.At(d.At) + wall.Normal(d.Swing) * (d.LeafWidth * 0.55 + (d.HingeOffset ?? 0))
+                : d.Pivot(wall) * .4 + d.Closed(wall) * .3 + d.Open(wall) * .3;
+            Label(d.Id, XY(labelPoint), small, teal);
         }
         foreach (var room in p.Rooms) Label(room.Name, XY(room.Point), roomFont, ink);
         g.DrawLine(rule, 42, hpx - 79, wpx - 42, hpx - 79);

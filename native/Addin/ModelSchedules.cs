@@ -37,13 +37,37 @@ internal static partial class ModelTools
     private static object Schedules(Document doc, JsonElement args) =>
         Page(args, "schedules", MatchingSchedules(doc, args), ScheduleSummary, 200);
 
+    private static ElementId[] SchedulePlacementIds(ViewSchedule schedule, bool strict = false)
+    {
+        var seen = new HashSet<long>();
+        var ids = new List<ElementId>();
+        bool split = false;
+        int count = 1;
+        try
+        {
+            split = schedule.IsSplit();
+            count = Math.Max(1, schedule.GetSegmentCount());
+        }
+        catch (Exception e) when (!strict && RecoverableReadError(e)) { }
+        int maxSeg = split ? count : 1;
+        for (int seg = -1; seg < maxSeg; seg++)
+        {
+            IList<ElementId> chunk;
+            try { chunk = schedule.GetScheduleInstances(seg); }
+            catch (Exception e) when (!strict && RecoverableReadError(e)) { continue; }
+            foreach (var id in chunk)
+                if (seen.Add(id.Value)) ids.Add(id);
+        }
+        ids.Sort((a, b) => a.Value.CompareTo(b.Value));
+        return ids.ToArray();
+    }
+
     private static Dictionary<string, object?> ScheduleSummary(ViewSchedule schedule)
     {
         var doc = schedule.Document;
         var def = schedule.Definition;
-        // -1 requests all instances of this schedule. Keep one entry per graphic
-        // so split segments on the same sheet can be distinguished.
-        var placements = schedule.GetScheduleInstances(-1).OrderBy(id => id.Value).Select(id =>
+        // Collect both whole-schedule (-1) and split-segment (0..N-1) placements.
+        var placements = SchedulePlacementIds(schedule).Select(id =>
         {
             var instance = (ScheduleSheetInstance)doc.GetElement(id);
             var sheet = doc.GetElement(instance.OwnerViewId) as ViewSheet;
@@ -82,13 +106,45 @@ internal static partial class ModelTools
         var summary = ScheduleSummary(schedule);
         var def = schedule.Definition;
         summary["is_itemized"] = def.IsItemized;
+        summary["is_material_takeoff"] = def.IsMaterialTakeoff;
+        summary["is_key_schedule"] = def.IsKeySchedule;
+        bool isSplit = false;
+        int segmentCount = 1;
+        double?[]? segmentHeightsMm = null;
+        try
+        {
+            isSplit = schedule.IsSplit();
+            segmentCount = schedule.GetSegmentCount();
+            if (segmentCount > 0)
+            {
+                var heights = new double?[segmentCount];
+                for (int i = 0; i < segmentCount; i++)
+                {
+                    double h = schedule.GetSegmentHeight(i);
+                    heights[i] = double.IsFinite(h) && h > 0 && h < 1e9 ? Math.Round(h * PaperMm, 2) : null;
+                }
+                segmentHeightsMm = heights;
+            }
+        }
+        catch (Exception e) when (RecoverableReadError(e)) { }
+        summary["is_split"] = isSplit;
+        summary["segment_count"] = segmentCount;
+        summary["segment_heights_mm"] = segmentHeightsMm;
+        summary["settings"] = new
+        {
+            itemized = def.IsItemized, show_headers = def.ShowHeaders, show_title = def.ShowTitle,
+            show_grid_lines = def.ShowGridLines, show_grand_total = def.ShowGrandTotal,
+            show_grand_total_count = def.ShowGrandTotal && def.ShowGrandTotalCount,
+            grand_total_title = def.ShowGrandTotal && def.ShowGrandTotalTitle ? def.GrandTotalTitle : null
+        };
         summary["filters"] = def.GetFilters().Select(f => new
         {
             field_id = f.FieldId.IntegerValue, comparison = f.FilterType.ToString(), value = FilterValue(f)
         }).ToArray();
         summary["sort_groups"] = def.GetSortGroupFields().Select(f => new
         {
-            field_id = f.FieldId.IntegerValue, order = f.SortOrder.ToString()
+            field_id = f.FieldId.IntegerValue, order = f.SortOrder.ToString(), show_header = f.ShowHeader,
+            show_footer = f.ShowFooter, show_footer_count = f.ShowFooter && f.ShowFooterCount, blank_line = f.ShowBlankLine
         }).ToArray();
         summary["fields"] = def.GetFieldOrder().Select(id =>
         {
@@ -96,7 +152,9 @@ internal static partial class ModelTools
             return new
             {
                 field_id = id.IntegerValue, name = field.GetName(), heading = field.ColumnHeading,
-                hidden = field.IsHidden, parameter_id = IdValue(field.ParameterId), field_type = field.FieldType.ToString()
+                hidden = field.IsHidden, width_mm = field.SheetColumnWidth * 304.8,
+                alignment = field.HorizontalAlignment.ToString(), display = field.DisplayType.ToString(), calculated = field.IsCalculatedField,
+                parameter_id = IdValue(field.ParameterId), field_type = field.FieldType.ToString()
             };
         }).ToArray();
         return new { status = "success", schedule = summary };

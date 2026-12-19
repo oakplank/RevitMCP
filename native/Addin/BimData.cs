@@ -108,6 +108,7 @@ internal static partial class ModelTools
             throw new ArgumentException("Use parameter_name only with group_by=parameter. Provide a nonblank name.");
         using var collector = Instances(doc, args);
         var classify = Classifier(doc, group, parameter);
+        var tests = Conditions(doc, args);
 
         // Aggregate once on the Revit thread. Never send every instance to
         // the model just to count the values or find a missing parameter.
@@ -116,6 +117,7 @@ internal static partial class ModelTools
         foreach (Element element in collector)
         {
             token.ThrowIfCancellationRequested();
+            if (tests != null && !tests(element)) continue;
             var key = classify(element);
             var (count, example) = groups.GetValueOrDefault(key);
             groups[key] = (count + 1, count == 0 ? element.Id.Value : Math.Min(example, element.Id.Value));

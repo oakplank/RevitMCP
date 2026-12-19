@@ -15,7 +15,9 @@ internal static class Protocol
 {
     public const int RequestLimit = 512 * 1024;
     public const int ReplyLimit = 24 * 1024 * 1024;
-    public static string PipeName(int pid) => $"RevitMCP.v1.{pid}";
+    // A client left running during an update must never send a write using
+    // the contract of a different add-in release.
+    public static string PipeName(int pid) => $"RevitMCP.v1.{Target.Year}.{Target.Version}.{pid}";
     public static object Error(string message) => new { is_error = true, error = message };
 
     // JSON parsers can disagree on which duplicate key wins. Resolve no method,

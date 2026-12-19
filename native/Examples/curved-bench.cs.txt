@@ -1,0 +1,32 @@
+var draftType = new FilteredElementCollector(doc)
+    .OfClass(typeof(ViewFamilyType)).Cast<ViewFamilyType>()
+    .First(t => t.ViewFamily == ViewFamily.Drafting);
+var drawing = ViewDrafting.Create(doc, draftType.Id);
+drawing.Name = "Curved bench - plan study";
+drawing.Scale = 12;
+
+int curves = 0;
+void Draw(Curve curve)
+{
+    cancellation.ThrowIfCancellationRequested();
+    doc.Create.NewDetailCurve(drawing, curve);
+    ++curves;
+}
+XYZ At(double r, double angle) => new XYZ(r * Math.Cos(angle), r * Math.Sin(angle), 0);
+double left = Math.PI / 6, right = Math.PI * 5 / 6;
+foreach (double r in new[] { 3.0, 3.12, 4.38, 4.5 })
+    Draw(Arc.Create(XYZ.Zero, r, left, right, XYZ.BasisX, XYZ.BasisY));
+
+const int bays = 12;
+for (int i = 0; i <= bays; ++i)
+{
+    double a = left + (right - left) * i / bays;
+    Draw(Line.CreateBound(At(3, a), At(4.5, a)));
+}
+
+using var options = new TextNoteOptions(doc.GetDefaultElementTypeId(ElementTypeGroup.TextNoteType))
+{
+    HorizontalAlignment = HorizontalTextAlignment.Center
+};
+TextNote.Create(doc, drawing.Id, new XYZ(0, 1.15, 0), "CURVED BENCH  /  PLAN", options);
+return new { view_id = drawing.Id.Value, bays, curves };

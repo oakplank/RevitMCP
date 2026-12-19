@@ -19,6 +19,8 @@ public sealed class App : IExternalApplication
             if (!File.Exists(bridge)) throw new FileNotFoundException($"Missing {bridge}. Reinstall RevitMCP.");
             handler = new Dispatcher();
             app.ControlledApplication.DocumentChanged += handler.Changed;
+            app.ControlledApplication.DocumentClosing += handler.Closing;
+            ModelTools.SweepStaleStaging();
             server = new PipeServer(Protocol.PipeName(Environment.ProcessId), bridge, handler.Dispatch, handler.Disconnect);
             server.Start();
             var panel = app.CreateRibbonPanel("RevitMCP");
@@ -53,6 +55,7 @@ public sealed class App : IExternalApplication
         if (handler != null)
         {
             app.ControlledApplication.DocumentChanged -= handler.Changed;
+            app.ControlledApplication.DocumentClosing -= handler.Closing;
             handler.Dispose();
             handler = null;
         }

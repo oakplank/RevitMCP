@@ -9,7 +9,8 @@ namespace RevitMCP.Addin;
 
 // All entry points run on Revit's UI thread. A pipe gets one outstanding
 // preview. Its token does not grant permission to execute anything.
-internal sealed class ScriptRunner(TimeProvider? clock = null)
+internal sealed class ScriptRunner(TimeProvider? clock = null,
+    Func<Document, Action<string, string?, long, long[], long[], long[]>>? beginJournal = null)
 {
     private sealed record Grant(string Session, Document Document, long Issued);
     private sealed record Preview(string Token, string Tool, string? Code, byte[]? Assembly, HousePlan? Plan,
@@ -28,6 +29,26 @@ internal sealed class ScriptRunner(TimeProvider? clock = null)
 #endif
     });
 
+    internal static bool IsCheck(string name, JsonElement args) => name == "execute_revit_code" &&
+        args.TryGetProperty("mode", out var mode) && mode.ValueEquals("check");
+
+    // Does not access a document, load emitted code, issue a preview token,
+    // or read or change a grant. Safe to run off the Revit API thread.
+    internal static object Check(JsonElement args, CancellationToken token)
+    {
+        if (!IsCheck("execute_revit_code", args) || args.EnumerateObject().Any(p => p.Name is not ("mode" or "code")) ||
+            !args.TryGetProperty("code", out var body) || string.IsNullOrWhiteSpace(body.GetString()))
+            throw new ArgumentException("For mode=check supply code alone. Nothing ran.");
+        var source = body.GetString()!;
+        CheckText(source);
+        _ = Compile.Value(source, token);
+        return new
+        {
+            status = "success", mode = "check", compiled = true, executed = false,
+            revit_year = Target.Year, source_sha256 = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(source)))
+        };
+    }
+
     internal bool HasTrust => grant != null && timer.GetElapsedTime(grant.Issued) < TimeSpan.FromMinutes(30)
         && grant.Document.IsValidObject;
     private bool Expired(Preview preview) => timer.GetElapsedTime(preview.Issued) >= TimeSpan.FromMinutes(10);
@@ -44,13 +65,14 @@ internal sealed class ScriptRunner(TimeProvider? clock = null)
         previews.Remove(sessionId);
     }
 
-    internal object Run(UIApplication app, string name, JsonElement args, string sessionId, Func<long> revision,
+    internal byte[] Run(UIApplication app, string name, JsonElement args, string sessionId, Func<long> revision,
         CancellationToken cancellation)
     {
         bool house = name == "build_house";
         if ((!house && name != "execute_revit_code") || string.IsNullOrWhiteSpace(sessionId))
             throw new ArgumentException("Expected a connected model edit request.");
         cancellation.ThrowIfCancellationRequested();
+        if (IsCheck(name, args)) return JsonSerializer.SerializeToUtf8Bytes(Check(args, cancellation));
         var ui = app.ActiveUIDocument ?? throw new InvalidOperationException("Open a Revit document.");
         var doc = ui.Document;
         var view = WorkingView.Require(ui);
@@ -82,6 +104,10 @@ internal sealed class ScriptRunner(TimeProvider? clock = null)
             if (token != null) throw new ArgumentException("Use preview_token only with mode=commit.");
         }
 
+        if (commit && args.EnumerateObject().Any(p => p.Name is "capture" or "pixel_size" or "focus_ids"))
+            throw new ArgumentException("Commit uses the exact preview capture. Send only mode and preview_token.");
+        if (!house && args.TryGetProperty("capture", out var capture) && capture.ValueEquals("target") && args.TryGetProperty("focus_ids", out _))
+            throw new ArgumentException("For capture=target omit focus_ids and return a view_id from the script.");
         var images = ScriptImages.Read(args, saved?.Images, house ? "both" : "none");
         string document = string.IsNullOrEmpty(doc.PathName) ? doc.Title : doc.PathName;
         bool trusted = false, grantTrust = false;
@@ -141,6 +167,7 @@ internal sealed class ScriptRunner(TimeProvider? clock = null)
 
         var edits = new ScriptEdits();
         string label = house ? "RevitMCP build house" : "RevitMCP script";
+        var recordJournal = commit ? beginJournal?.Invoke(doc) : null;
         using var group = new TransactionGroup(doc, label);
         ScriptEdits.Expect(group.Start(), TransactionStatus.Started);
         try
@@ -166,26 +193,11 @@ internal sealed class ScriptRunner(TimeProvider? clock = null)
             var focus = house && images.Mode != "none" && result.TryGetProperty("elements", out var items)
                 ? items.EnumerateArray().Select(e => e.GetProperty("element_id").GetInt64()).ToArray()
                 : edits.Created;
-            var captures = images.Capture(app, doc, focus);
-            cancellation.ThrowIfCancellationRequested();
-            if (commit)
-            {
-                CheckContext();
-                cancellation.ThrowIfCancellationRequested();
-                ScriptEdits.Expect(group.Assimilate(), TransactionStatus.Committed);
-                if (automatic) HouseSample.Frame(ui, view, plan!);
-            }
-            else
-            {
-                ScriptEdits.Expect(group.RollBack(), TransactionStatus.RolledBack);
-                CheckContext();
-                // The inner commit and group rollback can each raise DocumentChanged.
-                // Bind to the revision AFTER both, including any temporary capture views.
-                token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-                previews[sessionId] = new Preview(token, name, source, assembly, plan, doc, viewId, selection, revision(),
-                    timer.GetTimestamp(), images, edits);
-            }
-            return new
+            var captures = images.Capture(app, doc, focus, result);
+            if (!commit) token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+            // Materialize and size the response while the model can still roll
+            // back. Multiple large PNGs can exceed the combined transport limit.
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(new
             {
                 status = "success",
                 mode = commit ? "commit" : "preview",
@@ -197,12 +209,37 @@ internal sealed class ScriptRunner(TimeProvider? clock = null)
                 created_ids = edits.Created.Take(500).ToArray(), created_count = edits.Created.Length,
                 changed_ids = edits.Changed.Take(500).ToArray(), changed_count = edits.Changed.Length,
                 deleted_ids = edits.Deleted.Take(500).ToArray(), deleted_count = edits.Deleted.Length
-            };
+            });
+            if (bytes.Length > Protocol.ReplyLimit)
+                throw new ArgumentException("Response exceeds 24 MiB. Use a smaller pixel_size or fewer images.");
+            cancellation.ThrowIfCancellationRequested();
+            if (commit)
+            {
+                CheckContext();
+                cancellation.ThrowIfCancellationRequested();
+                ScriptEdits.Expect(group.Assimilate(), TransactionStatus.Committed);
+                recordJournal?.Invoke(name, saved?.Token, revision(), edits.Created, edits.Changed, edits.Deleted);
+                if (automatic) HouseSample.Frame(ui, view, plan!);
+            }
+            else
+            {
+                ScriptEdits.Expect(group.RollBack(), TransactionStatus.RolledBack);
+                WorkingView.RestoreSelection(ui, selection);
+                CheckContext();
+                // The inner commit and group rollback can each raise DocumentChanged.
+                // Bind to the revision AFTER both, including any temporary capture views.
+                previews[sessionId] = new Preview(token!, name, source, assembly, plan, doc, viewId, selection, revision(),
+                    timer.GetTimestamp(), images, edits);
+            }
+            return bytes;
         }
         finally
         {
             if (group.GetStatus() == TransactionStatus.Started)
+            {
                 ScriptEdits.Expect(group.RollBack(), TransactionStatus.RolledBack);
+                if (doc.IsValidObject && doc.Equals(app.ActiveUIDocument?.Document)) WorkingView.RestoreSelection(ui, selection);
+            }
         }
     }
 
@@ -227,8 +264,15 @@ internal sealed record ScriptImages(string Mode, long[]? Focus, int Size)
         args.TryGetProperty("focus_ids", out var ids) ? ids.EnumerateArray().Select(id => id.GetInt64()).ToArray() : previous?.Focus,
         args.TryGetProperty("pixel_size", out var size) ? size.GetInt32() : previous?.Size ?? 1200);
 
-    internal object[] Capture(UIApplication app, Document doc, long[] created)
+    internal object[] Capture(UIApplication app, Document doc, long[] created, JsonElement result)
     {
+        if (Mode == "target")
+        {
+            if (result.ValueKind != JsonValueKind.Object || !result.TryGetProperty("view_id", out var id) ||
+                id.ValueKind != JsonValueKind.Number || !id.TryGetInt64(out long viewId) || viewId <= 0)
+                throw new ArgumentException("For capture=target return new { view_id = drawing.Id.Value }; from the script.");
+            return ModelTools.CaptureTarget(doc, new ElementId(viewId), Size);
+        }
         if (Mode == "none") return [];
         bool CanFrame(long id)
         {

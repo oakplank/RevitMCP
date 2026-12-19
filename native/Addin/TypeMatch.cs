@@ -10,6 +10,8 @@ internal static class TypeMatch
     internal sealed record Match(string[] Marks, string Kind, double? Width, double? Height, BuiltInCategory Category,
         Candidate[] Candidates)
     {
+        internal bool? NameMatch(Candidate t) =>
+            Category == BuiltInCategory.OST_PlumbingFixtures ? FixtureKind.Matches(Kind, t.Family) : null;
         internal bool Exact(Candidate t) => Close(Width, t.Width) && Close(Height, t.Height);
     }
 
@@ -72,15 +74,20 @@ internal static class TypeMatch
     {
         var matches = Groups(doc, plan).Select(group =>
         {
+            var choices = group.Candidates.Where(t => group.NameMatch(t) != false)
+                .OrderByDescending(t => group.NameMatch(t) == true).ToArray();
             return new
             {
                 marks = group.Marks, kind = group.Kind, category = group.Category.ToString(),
-                width_or_thickness_ft = group.Width, height_ft = group.Height, count = group.Candidates.Length,
-                truncated = group.Candidates.Length > 12,
-                candidates = group.Candidates.Take(12).Select(t => new
+                width_or_thickness_ft = group.Width, height_ft = group.Height, count = choices.Length,
+                truncated = choices.Length > 12, name_conflicts = group.Candidates.Length - choices.Length,
+                guidance = choices.Length != 0 ? null : group.Kind is "door" or "window"
+                    ? "No compatible size. Load the specified type or explicitly allow representation=resize and check a new plan."
+                    : "No match. Check the loaded library and the required family, placement or thickness.",
+                candidates = choices.Take(12).Select(t => new
                 {
                     type_id = t.Id, family = t.Family, name = t.Name, placement = t.Placement,
-                    resize_required = !group.Exact(t),
+                    resize_required = !group.Exact(t), fixture_name_match = group.NameMatch(t),
                     width_or_thickness_ft = t.Width, height_ft = t.Height
                 }).ToArray()
             };
@@ -88,7 +95,7 @@ internal static class TypeMatch
         return new
         {
             document_id = ModelTools.DocumentId(doc), tolerance_mm = 1, matches, materials = Materials(doc, materialQuery),
-            note = "No types selected. Slabs filter by thickness when supplied. Fixtures filter by category. Check the family, host and front. Sizes marked resize_required are possible seeds only. Use list_family_types for longer lists."
+            note = "No types selected. Slabs filter by thickness when supplied. Fixture names are hints. Obvious plumbing conflicts are excluded. Check the actual family, host and front. Sizes marked resize_required are possible seeds only. Use list_family_types for longer lists."
         };
     }
 

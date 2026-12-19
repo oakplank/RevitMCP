@@ -39,20 +39,33 @@ internal static class PlanGeometry
         {
             Opening(door.Id, door.Wall, door.At, door.Width, 0, door.Height);
             var wall = walls[door.Wall];
-            var pivot = door.Pivot(wall);
-            var closed = (door.Closed(wall) - pivot) * (1 / door.Width);
             var open = wall.Normal(door.Swing);
+            double leafRadius = door.LeafWidth;
+            var leaves = door.Leaves().Select(leaf =>
+            {
+                var pivot = door.Pivot(wall, leaf);
+                return (Pivot: pivot, Closed: (door.Closed(wall, leaf) - pivot) * (1 / leafRadius));
+            }).ToArray();
             foreach (var (item, outline) in fixtures)
             {
                 if (item.Elevation >= door.Height || item.Elevation + item.Height <= 0) continue;
-                var delta = item.Point - pivot;
-                if (outline.Length > 1)
+                foreach (var (pivot, closed) in leaves)
                 {
-                    if (TouchesSwing(outline, pivot, closed, open, door.Width))
-                        notes.Add($"{item.Id} footprint intersects the swing of {door.Id}. Check clearance.");
+                    var delta = item.Point - pivot;
+                    if (outline.Length > 1)
+                    {
+                        if (TouchesSwing(outline, pivot, closed, open, leafRadius))
+                        {
+                            notes.Add($"{item.Id} footprint intersects the swing of {door.Id}. Check clearance.");
+                            break;
+                        }
+                    }
+                    else if (delta.Length() < leafRadius && delta.Dot(closed) >= 0 && delta.Dot(open) >= 0)
+                    {
+                        notes.Add($"{item.Id} insertion point is in the swing of {door.Id}. Check clearance.");
+                        break;
+                    }
                 }
-                else if (delta.Length() < door.Width && delta.Dot(closed) >= 0 && delta.Dot(open) >= 0)
-                    notes.Add($"{item.Id} insertion point is in the swing of {door.Id}. Check clearance.");
             }
         }
         foreach (var window in plan.Windows)

@@ -9,7 +9,7 @@ using Microsoft.CodeAnalysis.CSharp;
 
 namespace RevitMCP.Addin;
 
-// Only load Roslyn on the first approved request. Reuse metadata, never an
+// Load Roslyn on the first check or approved request. Reuse metadata, never an
 // arbitrary set of assemblies from other add-ins loaded in this process.
 internal sealed class ScriptCompiler
 {

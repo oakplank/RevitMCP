@@ -17,6 +17,12 @@ internal sealed partial class HousePlacement
         if (f.Kind.ToLowerInvariant() is "toilet" or "lavatory" or "sink" or "vanity sink" or "kitchen sink" or "tub" or "shower" or "shower tray"
             && category != BuiltInCategory.OST_PlumbingFixtures)
             throw Error(f.Id, $"Choose a Plumbing Fixtures type for {f.Kind}. Type {f.TypeId} is {type.Category.Name}.");
+        if (category == BuiltInCategory.OST_PlumbingFixtures)
+        {
+            var match = FixtureKind.Matches(f.Kind, type.FamilyName);
+            if (match == false) throw Error(f.Id, $"Type {f.TypeId} is '{type.FamilyName}', which conflicts with '{f.Kind}'. Check match_house_types.");
+            if (match == null) warnings.Add($"Check {f.Id}: family '{type.FamilyName}' could not be confirmed as '{f.Kind}' from its name.");
+        }
         var placement = type.Family.FamilyPlacementType;
         if (placement == FamilyPlacementType.OneLevelBased && f.Wall != null)
             throw Error(f.Id, "A level-based fixture does not accept a wall host. Omit wall or select a hosted type.");
@@ -131,10 +137,28 @@ internal sealed partial class HousePlacement
         ElementTransformUtils.RotateElement(instance.Document, instance.Id, axis, delta);
     }
 
+    private string[]? IntersectingWalls(PlanFixture fixture, FamilyInstance instance)
+    {
+        if (!ElementIntersectsFilter.IsElementSupported(instance)) return null;
+        var candidates = plan.Walls.Where(w => w.Id != fixture.Wall)
+            .ToDictionary(w => new ElementId(ids[w.Id]), w => w.Id);
+        if (candidates.Count == 0) return [];
+        using var walls = new FilteredElementCollector(doc, candidates.Keys.ToList());
+        using var filter = new ElementIntersectsElementFilter(instance);
+        var hits = walls.WherePasses(filter).ToElementIds().Select(id => candidates[id]).Order().ToArray();
+        if (hits.Length > 0)
+            warnings.Add($"Check {fixture.Id}: the loaded fixture intersects wall(s) {string.Join(", ", hits)}. Check its insertion point, offset and orientation.");
+        return hits;
+    }
+
     private object MeasureFixture(PlanFixture f)
     {
         if (f.Representation == "geometry") return HouseProxy.Measure(Get<DirectShape>(ids[f.Id]), f, z);
         var instance = Get<FamilyInstance>(ids[f.Id]);
+        if (f.Wall == null && instance.Symbol.Family.FamilyPlacementType == FamilyPlacementType.WorkPlaneBased &&
+            instance.Location is LocationPoint anchor && Math.Abs(anchor.Point.Z - z - f.Elevation) > Tol)
+            throw Error(f.Id, $"This family stayed at {anchor.Point.Z - z:G8} ft above level on its floor host. " +
+                $"Requested {f.Elevation:G8} ft. Choose a compatible type or place it separately on the actual support face.");
         var point = Insertion(f.Id, instance, f.TypeId, Point(f.Point, f.Elevation));
         if (fixtureHosts.TryGetValue(f.Id, out var hostId))
         {
@@ -149,6 +173,7 @@ internal sealed partial class HousePlacement
         if (instance.Mirrored && f.FrontOffset is not (null or 0 or 180))
             throw Error(f.Id, "A mirrored instance needs separate front verification. Choose an unmirrored placement.");
         var front = f.MeasuredFront(XY(facing));
+        using var box = instance.get_BoundingBox(null);
         if (!f.FrontOffset.HasValue)
             warnings.Add($"Type {f.TypeId} reports only its Revit facing axis. Inspect the front in plan and supply front_offset_degrees before committing.");
         return new
@@ -156,6 +181,8 @@ internal sealed partial class HousePlacement
             type_id = instance.GetTypeId().Value, family_name = instance.Symbol.FamilyName,
             type_name = ((Element)instance.Symbol).Name, host_id = instance.Host?.Id.Value,
             insertion_ft = Coordinates(point), elevation_ft = point.Z - z,
+            bounds_ft = box == null ? null : new { min = Coordinates(box.Min), max = Coordinates(box.Max) },
+            intersects_walls = IntersectingWalls(f, instance),
             facing_axis = Coordinates(facing), front_offset_degrees = f.FrontOffset,
             front_along_facing = f.FrontOffset switch { 0 => true, 180 => false, _ => (bool?)null },
             angle_degrees = (Math.Atan2(front.Y, front.X) * 180 / Math.PI + 360) % 360,

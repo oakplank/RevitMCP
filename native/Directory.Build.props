@@ -8,7 +8,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
-    <Version>0.4.0</Version>
+    <Version>0.6.0</Version>
     <Deterministic>true</Deterministic>
     <RevitDir Condition="'$(RevitDir)' == ''">$(ProgramW6432)\Autodesk\Revit $(RevitYear)</RevitDir>
   </PropertyGroup>

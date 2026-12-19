@@ -174,7 +174,7 @@ internal static class PlanReader
         var doors = Rows("doors", "type_id wall at width height hinge swing hinge_along_hand swing_along_facing representation hinge_offset frame", (e, id) =>
         {
             var door = new PlanDoor(id, Binding(e, id), Wall(e), Length(e, "at"), Length(e, "width"),
-                Length(e, "height"), Choice(e, "hinge", "start", "end"), Choice(e, "swing", "left", "right"),
+                Length(e, "height"), Choice(e, "hinge", "start", "end", "both"), Choice(e, "swing", "left", "right"),
                 Flag(e, "hinge_along_hand"), Flag(e, "swing_along_facing"), Representation(e, "resize"),
                 e.TryGetProperty("hinge_offset", out _) ? Length(e, "hinge_offset", false) : null,
                 e.TryGetProperty("frame", out _) ? Choice(e, "frame", "masonry", "drywall") : null);
@@ -182,7 +182,7 @@ internal static class PlanReader
                 throw new ArgumentException("hinge_offset must be inside the host wall.");
             if (door.HingeOffset.HasValue)
                 notes.Add($"{id} requires a measured hinge and 90 degree arc. Family axes alone cannot verify a setback.");
-            else if (door.HingeAlongHand == null || door.SwingAlongFacing == null)
+            else if (door.IsDouble ? door.SwingAlongFacing == null : (door.HingeAlongHand == null || door.SwingAlongFacing == null))
                 notes.Add($"{id} requires a measurable swing arc or verified family calibration in Revit.");
             return door;
         });
@@ -311,10 +311,10 @@ internal static class PlanReader
         return text;
     }
     private static string Text(JsonElement row, string key) => Clean(Required(row, key), key, 80);
-    private static string Choice(JsonElement row, string key, string a, string b)
+    private static string Choice(JsonElement row, string key, params string[] allowed)
     {
         string text = Text(row, key);
-        return text == a || text == b ? text : throw new ArgumentException($"{key} must be {a} or {b}.");
+        return allowed.Contains(text) ? text : throw new ArgumentException($"{key} must be {string.Join(" or ", allowed)}.");
     }
     private static bool? Flag(JsonElement row, string key) => row.TryGetProperty(key, out var v)
         ? v.ValueKind is JsonValueKind.True or JsonValueKind.False ? v.GetBoolean()

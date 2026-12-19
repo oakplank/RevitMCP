@@ -2,17 +2,18 @@ using System.Text.Json;
 
 namespace RevitMCP;
 
-// Keep discovery local and stateless. Each topic can dispatch only its declared
-// read operations. The original ToolSpec still validates every operation.
+// Schema discovery is local. Each connection receives only allowed operations.
 internal sealed class BimTopic
 {
     private readonly Dictionary<string, ToolSpec> members;
     internal ToolSpec Spec { get; }
+    internal bool Writes => members.Keys.Any(BimCatalog.Writes);
 
-    private BimTopic(Dictionary<string, ToolSpec> reads, string name, string description, params string[] names)
+    private BimTopic(string name, string description, IEnumerable<ToolSpec> tools)
     {
-        members = names.ToDictionary(n => n, n => reads[n]);
-        Spec = new ToolSpec(name, description + " Use help=true for an index, operation + help=true for its schema, operation + input to run, or {} for all schemas.",
+        members = tools.ToDictionary(t => t.Name);
+        var names = members.Keys.ToArray();
+        Spec = new ToolSpec(name, description + " help=true lists inputs. Add operation for one schema. Run with operation and input.",
             JsonSerializer.Serialize(new
             {
                 type = "object",
@@ -26,21 +27,32 @@ internal sealed class BimTopic
             }));
     }
 
-    internal static BimTopic[] Create()
+    internal static BimTopic[] Create(bool readOnly = false)
     {
         var reads = ModelCatalog.Tools.Append(HouseCatalog.Check).Append(HouseCatalog.Match)
             .ToDictionary(t => t.Name);
-        return
-        [
-            new(reads, "bim_schedules", "Read schedules, filters, rows and placements. Find and compare fields. For instance counts use bim_elements.",
-                "list_schedules", "get_schedule_info", "get_schedule_rows", "list_schedule_available_fields", "compare_schedule_fields"),
-            new(reads, "bim_elements", "Inspect model elements, selection, parameters, rooms, family types and warnings. Count by level, type or parameter. Filter by value, blank, missing or ambiguous.",
-                "get_active_selection", "filter_elements", "summarize_elements", "get_element_properties", "list_family_types", "list_model_warnings"),
-            new(reads, "bim_views", "Find sheets, placed views and schedules, and the current view.",
-                "get_active_view_info", "list_views", "list_sheets"),
-            new(reads, "bim_plans", "Validate a house drawing and find matching Revit types. No model changes.",
-                HouseCatalog.Check.Name, HouseCatalog.Match.Name)
-        ];
+        var topics = new List<BimTopic>();
+        void Add(string name, string description, params string[] original)
+        {
+            var members = original.Select(key => reads[key]).Concat(BimCatalog.Entries.Values
+                .Where(t => t.Topic == name && (!readOnly || t.Action == BimAction.Read)).Select(t => t.Tool)).ToArray();
+            if (members.Length != 0) topics.Add(new(name, description, members));
+        }
+        Add("bim_schedules", "Schedules, fields, filters, rows and placements. For instance counts use bim_elements.",
+            "list_schedules", "get_schedule_info", "get_schedule_rows", "list_schedule_available_fields", "compare_schedule_fields");
+        Add("bim_elements", "Selection, reusable sets, properties, rooms, loaded family inspection, types and warnings. Filter or count by level, type or parameter.",
+            "get_active_selection", "filter_elements", "summarize_elements", "get_element_properties", "list_family_types", "list_model_warnings");
+        Add("bim_graphics", readOnly ? "Inspect view overrides, graphic precedence diagnostics and patterns." : "Graphics precedence diagnostics, element/category/subcategory overrides, patterns and temporary isolation.");
+        Add("bim_views", "Views, sheets, screenshot-to-element mapping and visibility/occlusion diagnostics.", "get_active_view_info", "list_views", "list_sheets");
+        Add("bim_parameters", readOnly ? "Parameter keys, values and project/shared parameter bindings." : "Inspect, update, synchronize and create project/shared parameters.");
+        Add("bim_geometry", "Locations, dimensions, hosts, relationships, materials and intersections.");
+        Add("bim_sheets", "Title blocks, sheet layouts, viewport alignment, revisions and PDF/DWG exports.");
+        Add("bim_annotations", "Tags, dimensions, spot dimensions, text notes, detail lines, filled regions, detail components and revision clouds.");
+        Add("bim_project", "Resolve names, update project info, project coordinates, worksets, phases, links, health audits, execution journal, state diffs and coordinated edits.");
+        Add("bim_model", "Create levels, grids, walls, columns, beams, floors, ceilings, roofs, rooms; load families, resolve placement constraints and place instances.");
+        Add("bim_materials", "Materials, shaded colors, layer assignments and face paint.");
+        Add("bim_plans", "Check a house plan and match Revit types.", HouseCatalog.Check.Name, HouseCatalog.Match.Name);
+        return topics.ToArray();
     }
 
     internal IEnumerable<ToolSpec> Members => members.Values;
@@ -72,16 +84,9 @@ internal sealed class BimTopic
             return (null, JsonSerializer.SerializeToElement(new
             {
                 topic = Spec.Name,
-                operations = requested.Select(t => new { operation = t.Name, description = t.Description, inputSchema = t.Input })
+                operations = requested.Select(t => new { operation = t.Name, readOnly = !BimCatalog.Writes(t.Name), description = t.Description, inputSchema = t.Input })
             }));
         }
-        var tool = members[name];
-        if (!supplied) input = McpServer.Empty;
-        try { tool.Validate(input); }
-        catch (ArgumentException ex)
-        {
-            throw new ArgumentException($"{name}: {ex.Message} Call {Spec.Name} with operation={name} and help=true for its input schema.");
-        }
-        return (tool, input);
+        return (members[name], supplied ? input : McpServer.Empty);
     }
 }

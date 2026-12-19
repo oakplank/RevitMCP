@@ -13,6 +13,7 @@ internal static class Target
     public const string ServerName = "revitmcp-native";
 #endif
     public const int ApiMajor = Year - 2000;
+    internal static string Version { get; } = typeof(Target).Assembly.GetName().Version!.ToString(3);
 
     public static string[] LaunchArgs(AccessMode access, bool compact, int? pid = null)
     {

@@ -10,13 +10,13 @@ internal static class ScriptReview
 {
     // No action is the default. Closing the window or pressing Escape denies the request.
     internal static bool Ask(nint owner, string document, string view, string details, string? previewSummary,
-        string images, CancellationToken cancellation, bool house = false)
+        string images, CancellationToken cancellation, bool house = false, bool bim = false)
     {
         bool commit = previewSummary != null;
         var content = new DockPanel { Margin = new Thickness(20) };
         var window = new Window
         {
-            Title = house ? "RevitMCP  |  Review house plan" : "RevitMCP  |  Review C#",
+            Title = bim ? "RevitMCP  |  Review model edit" : house ? "RevitMCP  |  Review house plan" : "RevitMCP  |  Review C#",
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             Width = Math.Min(860, SystemParameters.WorkArea.Width),
             Height = Math.Min(690, SystemParameters.WorkArea.Height),
@@ -33,7 +33,7 @@ internal static class ScriptReview
 
         Add(new TextBlock
         {
-            Text = house ? "Build this house in Revit?" :
+            Text = bim ? "Apply this change to the open model?" : house ? "Build this house in Revit?" :
                 commit ? "Run again and keep the changes?" : "Preview this code without keeping its edits?",
             FontSize = 20, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap
         }, Dock.Top);
@@ -43,6 +43,7 @@ internal static class ScriptReview
             "both" => "Active and 3D views",
             "3d" => "3D view",
             "active" => "Active view",
+            "target" => "Target view",
             _ => "No images"
         };
         Add(new TextBlock
@@ -55,12 +56,14 @@ internal static class ScriptReview
             Add(new TextBlock
             {
                 Text = $"Preview showed {previewSummary}." +
-                    (house ? "" : " Running the same code again can give different results."),
+                    (house || bim ? "" : " Running the same code again can give different results."),
                 TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8)
             }, Dock.Top);
         Add(new TextBlock
         {
-            Text = house ? "Check the dimensions and openings against the source plan. The edits will appear as one Undo step. " +
+            Text = bim ? "Check the operation, target IDs and changes below. This edit will appear as one Undo step. " +
+                "Only the fixed operation shown will run. Results and images go to the MCP client." :
+                house ? "Check the dimensions and openings against the source plan. The edits will appear as one Undo step. " +
                    "Results and images go to the MCP client." :
                    (commit ? "" : "No preview edits will remain visible in the project. ") +
                    "Code runs with your Windows permissions and can block Revit. Rollback covers only the Revit transaction. " +
@@ -71,12 +74,12 @@ internal static class ScriptReview
         var actions = new StackPanel
         {
             Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
-            Margin = new Thickness(0, house ? 12 : 0, 0, 0)
+            Margin = new Thickness(0, house || bim ? 12 : 0, 0, 0)
         };
         var cancel = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(20, 6, 20, 6) };
         var run = new Button
         {
-            Content = house ? "Build house" : commit ? "Commit once" : "Preview once",
+            Content = bim ? "Apply change" : house ? "Build house" : commit ? "Commit once" : "Preview once",
             Margin = new Thickness(10, 0, 0, 0), Padding = new Thickness(20, 6, 20, 6)
         };
         actions.Children.Add(cancel);
@@ -97,7 +100,7 @@ internal static class ScriptReview
                 TextWrapping = TextWrapping.Wrap
             }
         };
-        if (!house) Add(trust, Dock.Bottom);
+        if (!house && !bim) Add(trust, Dock.Bottom);
         content.Children.Add(new TextBox
         {
             Text = details, IsReadOnly = true, FontFamily = new FontFamily("Consolas"), Padding = new Thickness(8),
@@ -127,6 +130,6 @@ internal static class ScriptReview
             throw new OperationCanceledException("Review expired after two minutes. Nothing ran. Do not retry.");
         if (approved != true)
             throw new OperationCanceledException("Review cancelled. Nothing ran. Do not retry.");
-        return !house && trust.IsChecked == true;
+        return !house && !bim && trust.IsChecked == true;
     }
 }

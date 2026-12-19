@@ -33,11 +33,19 @@ internal sealed record PlanDoor(string Id, long TypeId, string Wall, double At, 
     string Hinge, string Swing, bool? HingeAlongHand, bool? SwingAlongFacing, string Representation = "family",
     double? HingeOffset = null, string? Frame = null)
 {
+    public bool IsDouble => Hinge == "both";
+    public double LeafWidth => IsDouble ? Width / 2 : Width;
+    public string[] Leaves() => IsDouble ? ["start", "end"] : [Hinge];
     private PlanPoint Jamb(PlanWall wall, double sign) =>
         wall.At(At + sign * Width / 2) + wall.Normal(Swing) * (HingeOffset ?? 0);
-    public PlanPoint Pivot(PlanWall wall) => Jamb(wall, Hinge == "start" ? -1 : 1);
-    public PlanPoint Closed(PlanWall wall) => Jamb(wall, Hinge == "start" ? 1 : -1);
-    public PlanPoint Open(PlanWall wall) => Pivot(wall) + wall.Normal(Swing) * Width;
+    public PlanPoint Pivot(PlanWall wall, string leaf) => Jamb(wall, leaf == "start" ? -1 : 1);
+    public PlanPoint Closed(PlanWall wall, string leaf) => IsDouble
+        ? wall.At(At) + wall.Normal(Swing) * (HingeOffset ?? 0)
+        : Jamb(wall, leaf == "start" ? 1 : -1);
+    public PlanPoint Open(PlanWall wall, string leaf) => Pivot(wall, leaf) + wall.Normal(Swing) * LeafWidth;
+    public PlanPoint Pivot(PlanWall wall) => Pivot(wall, Hinge);
+    public PlanPoint Closed(PlanWall wall) => Closed(wall, Hinge);
+    public PlanPoint Open(PlanWall wall) => Open(wall, Hinge);
 }
 internal sealed record PlanWindow(string Id, long TypeId, string Wall, double At, double Width, double Height,
     double Sill, string Facing, string Representation = "family");
@@ -156,7 +164,9 @@ internal sealed record HousePlan(long LevelId, PlanWall[] Walls, PlanDoor[] Door
         foreach (var w in Walls)
             text.AppendLine($"{w.Id}   Wall {w.Assembly?.Id ?? w.Representation} {w.TypeId}  top roof {w.TopRoof ?? "none"}   {w.Start} to {w.End}   thickness {w.Thickness:G6}   height {w.Height:G6}   exterior {w.Exterior}");
         foreach (var d in Doors)
-            text.AppendLine($"{d.Id}   Door {d.Representation} {d.TypeId}   {d.Wall} at {d.At:G6}   {d.Width:G6} x {d.Height:G6}   hinge toward {d.Hinge}, opens {d.Swing}, offset toward swing {d.HingeOffset?.ToString("G6") ?? "family default"}, frame {d.Frame ?? "family default"}   hinge along hand {d.HingeAlongHand?.ToString() ?? "from arc"}   swing along facing {d.SwingAlongFacing?.ToString() ?? "from arc"}");
+            text.AppendLine(d.IsDouble
+                ? $"{d.Id}   Double Door {d.Representation} {d.TypeId}   {d.Wall} at {d.At:G6}   {d.Width:G6} x {d.Height:G6}   hinges both, opens {d.Swing}, offset toward swing {d.HingeOffset?.ToString("G6") ?? "family default"}, frame {d.Frame ?? "family default"}   swing along facing {d.SwingAlongFacing?.ToString() ?? "from arc"}"
+                : $"{d.Id}   Door {d.Representation} {d.TypeId}   {d.Wall} at {d.At:G6}   {d.Width:G6} x {d.Height:G6}   hinge toward {d.Hinge}, opens {d.Swing}, offset toward swing {d.HingeOffset?.ToString("G6") ?? "family default"}, frame {d.Frame ?? "family default"}   hinge along hand {d.HingeAlongHand?.ToString() ?? "from arc"}   swing along facing {d.SwingAlongFacing?.ToString() ?? "from arc"}");
         foreach (var w in Windows)
             text.AppendLine($"{w.Id}   Window {w.Representation} {w.TypeId}   {w.Wall} at {w.At:G6}   {w.Width:G6} x {w.Height:G6}   sill {w.Sill:G6}   facing {w.Facing}");
         foreach (var f in Fixtures)

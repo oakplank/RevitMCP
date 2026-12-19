@@ -30,16 +30,29 @@ internal sealed class ScriptEdits : IFailuresPreprocessor
 
     public FailureProcessingResult PreprocessFailures(FailuresAccessor accessor)
     {
-        if (accessor.GetSeverity() is FailureSeverity.None or FailureSeverity.Warning)
-            return FailureProcessingResult.Continue;
-        failure = string.Join("\n", accessor.GetFailureMessages()
-            .Where(m => m.GetSeverity() != FailureSeverity.Warning).Take(5).Select(m => m.GetDescriptionText()));
+        // A warning can open a modal dialog and stall an unattended client.
+        // Abort and report it with the affected IDs. Never discard warnings.
+        if (accessor.GetSeverity() == FailureSeverity.None) return FailureProcessingResult.Continue;
+        failure = string.Join("\n", accessor.GetFailureMessages().OrderByDescending(m => m.GetSeverity()).Take(5)
+            .Select(m => $"{m.GetSeverity()} {m.GetDescriptionText()} [{string.Join(", ", m.GetFailingElementIds().Take(10).Select(id => id.Value))}]"));
         return FailureProcessingResult.ProceedWithRollBack;
+    }
+
+    internal static void CheckWriteContext(Document doc)
+    {
+        using var probe = new Transaction(doc, "RevitMCP write check");
+        Expect(probe.Start(), TransactionStatus.Started);
+        Expect(probe.RollBack(), TransactionStatus.RolledBack);
     }
 
     internal void Apply(UIApplication app, Document doc, string label, Action edit,
         CancellationToken cancellation)
     {
+        // Reading formatted schedule rows can leave Revit reporting the schedule
+        // as modified by the next unrelated transaction. Clear pending read effects
+        // before both passes. Never drop schedule IDs from the verified change set.
+        cancellation.ThrowIfCancellationRequested();
+        CheckWriteContext(doc);
         using var transaction = new Transaction(doc, label);
         Expect(transaction.Start(), TransactionStatus.Started);
         try

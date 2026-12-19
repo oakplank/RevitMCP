@@ -10,20 +10,64 @@ namespace RevitMCP.Addin;
 internal sealed class Dispatcher : IExternalEventHandler, IDisposable
 {
     private readonly Dictionary<string, ToolSpec> tools = ModelCatalog.Tools.Concat(ScriptCatalog.Tools)
+        .Concat(BimCatalog.Entries.Values.Select(e => e.Tool)).Append(BimCatalog.AutomaticCommit)
         .Append(HouseCatalog.Host).Append(HouseCatalog.MatchHost).Append(HouseCatalog.Sample).ToDictionary(t => t.Name);
-    private readonly Dictionary<string, Document> documents = [];
+    private readonly Dictionary<string, BimSession> sessions = [];
     private readonly ConcurrentQueue<string> departures = new();
     private readonly RevitQueue queue = new();
-    private readonly ScriptRunner scripts = new();
+    private readonly ScriptRunner scripts = new(beginJournal: doc =>
+    {
+        var before = ModelTools.CaptureWarnings(doc);
+        return (op, previewToken, rev, created, changed, deleted) =>
+            ModelTools.RecordCommit(doc, op, previewToken, rev, created, changed, deleted, before, ModelTools.CaptureWarnings(doc));
+    });
     private readonly ExternalEvent wake;
+    private readonly Dictionary<Document, long> revisions = [];
+    private Document? suppressedReadDocument;
     private bool closed;
-    private long revision;
 
     internal Dispatcher() => wake = ExternalEvent.Create(this);
     public string GetName() => "RevitMCP";
-    internal void Changed(object? sender, DocumentChangedEventArgs e) => ++revision;
+
+    internal void Changed(object? sender, DocumentChangedEventArgs e)
+    {
+        var doc = e.GetDocument();
+        if (doc == null || !doc.IsValidObject) return;
+        if (suppressedReadDocument != null && suppressedReadDocument.IsValidObject && suppressedReadDocument.Equals(doc))
+            return;
+        revisions[doc] = revisions.GetValueOrDefault(doc) + 1;
+    }
+
+    internal void Closing(object? sender, DocumentClosingEventArgs e)
+    {
+        if (e.Document == null) return;
+        revisions.Remove(e.Document);
+        ModelTools.ReleaseDocumentId(e.Document);
+        foreach (var session in sessions.Values)
+            if (session.Document.IsValidObject && session.Document.Equals(e.Document))
+                session.Revoke();
+    }
+
+    private long Revision(Document? doc)
+    {
+        if (doc == null || !doc.IsValidObject) return 0;
+        PruneRevisions();
+        return revisions.GetValueOrDefault(doc);
+    }
+
+    private void PruneRevisions()
+    {
+        if (revisions.Count <= 8) return;
+        var stale = revisions.Keys.Where(d => !d.IsValidObject).ToArray();
+        foreach (var d in stale) revisions.Remove(d);
+    }
+
     internal bool HasTrust => scripts.HasTrust;
-    internal void Revoke() => scripts.Revoke();
+    internal void Revoke()
+    {
+        scripts.Revoke();
+        foreach (var session in sessions.Values) session.Revoke();
+    }
 
     internal Task<byte[]> Dispatch(Request request, string session, CancellationToken token)
     {
@@ -32,6 +76,12 @@ internal sealed class Dispatcher : IExternalEventHandler, IDisposable
             if (!tools.TryGetValue(request.Name, out var tool))
                 return Error("Unknown Revit tool.");
             tool.Validate(request.Arguments);
+            if (ScriptRunner.IsCheck(request.Name, request.Arguments))
+                return Task.Run(() =>
+                {
+                    try { return JsonSerializer.SerializeToUtf8Bytes(ScriptRunner.Check(request.Arguments, token)); }
+                    catch (Exception e) { return JsonSerializer.SerializeToUtf8Bytes(Protocol.Error(e.Message)); }
+                }, token);
             lock (queue)
             {
                 if (closed || token.IsCancellationRequested) return Error(RevitQueue.Busy);
@@ -67,7 +117,7 @@ internal sealed class Dispatcher : IExternalEventHandler, IDisposable
                 while (departures.TryDequeue(out var id))
                 {
                     scripts.Disconnect(id);
-                    documents.Remove(id);
+                    if (sessions.Remove(id, out var departed)) departed.Dispose();
                 }
                 item = queue.Take();
                 if (item == null) return;
@@ -78,7 +128,7 @@ internal sealed class Dispatcher : IExternalEventHandler, IDisposable
                 var result = RunOnUi(app, item);
                 // Only plain data leaves the API context. Detached snapshots
                 // prevent Revit objects from being accessed on a pipe thread.
-                item.Reply.TrySetResult(JsonSerializer.SerializeToUtf8Bytes(result));
+                item.Reply.TrySetResult(result as byte[] ?? JsonSerializer.SerializeToUtf8Bytes(result));
             }
             catch (Exception e)
             {
@@ -91,12 +141,14 @@ internal sealed class Dispatcher : IExternalEventHandler, IDisposable
     {
         var (request, id, token) = item;
         var doc = app.ActiveUIDocument?.Document;
-        if (documents.TryGetValue(id, out var last) && (!last.IsValidObject || !last.Equals(doc)))
+        if (sessions.TryGetValue(id, out var last) && (!last.Document.IsValidObject || !last.Document.Equals(doc)))
         {
             scripts.Disconnect(id);
             if (request.Name != "get_revit_project_info")
                 throw new InvalidOperationException("Active document changed. Read get_revit_project_info before continuing.");
-            documents.Remove(id);
+            last.Dispose();
+            sessions.Remove(id);
+            last = null;
         }
         if (request.Name == HouseCatalog.Sample.Name)
         {
@@ -104,14 +156,31 @@ internal sealed class Dispatcher : IExternalEventHandler, IDisposable
                 throw new InvalidOperationException("Read the active project first. The sample requires its current document ID.");
             return HouseSample.Build(app, doc, token);
         }
-        if (doc != null) documents[id] = doc;
+        if (doc != null && last == null) sessions[id] = last = new BimSession(doc);
+        if (request.Name == BimCatalog.AutomaticCommit.Name || BimCatalog.Writes(request.Name))
+        {
+            if (doc == null || last == null || !last.ReadProject)
+                throw new InvalidOperationException("Call get_revit_project_info on this connection before making changes.");
+            return last.Execute(app, request, () => Revision(last.Document), token);
+        }
+        if (request.Name == "get_revit_project_info" && last != null) last.ReadProject = true;
         if (request.Name == "match_house_types")
             return TypeMatch.Find(doc ?? throw new InvalidOperationException("Open a project first."),
                 PlanReader.Inspect(request.Arguments.GetProperty("plan")).Plan,
                 request.Arguments.TryGetProperty("material_query", out var query) ? query.GetString() : null);
+        // A successful focus capture or schedule audit rolls its temporary edits
+        // back inside a TransactionGroup. Suppress revision bumps only for that
+        // document during the synchronous read so unrelated documents still track
+        // every change and no shared revision counter is ever rewound.
+        if (request.Name is "capture_revit_view" or "export_element_snapshot" or "audit_schedule_capabilities" or "compare_schedules")
+        {
+            suppressedReadDocument = doc;
+            try { return ModelTools.Run(app, request.Name, request.Arguments, token, last); }
+            finally { suppressedReadDocument = null; }
+        }
         return request.Name is "execute_revit_code" or "build_house"
-            ? scripts.Run(app, request.Name, request.Arguments, id, () => revision, token)
-            : ModelTools.Run(app, request.Name, request.Arguments, token);
+            ? scripts.Run(app, request.Name, request.Arguments, id, () => Revision(doc), token)
+            : ModelTools.Run(app, request.Name, request.Arguments, token, last);
     }
 
     public void Dispose()
@@ -123,6 +192,8 @@ internal sealed class Dispatcher : IExternalEventHandler, IDisposable
             wake.Dispose();
         }
         scripts.Revoke();
-        documents.Clear();
+        foreach (var session in sessions.Values) session.Dispose();
+        sessions.Clear();
+        revisions.Clear();
     }
 }
