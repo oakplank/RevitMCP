@@ -1,9 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
-  <ItemGroup>
-    <ProjectReference Include="..\Bridge\RevitMCP.Bridge.csproj" />
-    <Compile Include="..\Addin\PipeServer.cs" Link="PipeServer.cs" />
-    <Compile Include="..\Addin\HouseSwing.cs" Link="HouseSwing.cs" />
-    <None Include="..\Examples\**\*" Link="Examples\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
-  </ItemGroup>
-</Project>
