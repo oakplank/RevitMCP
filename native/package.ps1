@@ -42,11 +42,9 @@ foreach ($dll in 'RevitAPI.dll', 'RevitAPIUI.dll') {
         throw "Expected Revit $Year references. Found $dll $version in $RevitDir."
     }
 }
-if (!$Dotnet) {
-    $Dotnet = if ($Year -eq '2025') { "$env:ProgramW6432\dotnet\dotnet.exe" }
-              else { Join-Path $repo '.revitmcp_runtime\dotnet10\dotnet.exe' }
-    if (!(Test-Path -LiteralPath $Dotnet)) { $Dotnet = 'dotnet' }
-}
+if (!$Dotnet) { $Dotnet = 'dotnet' }
+$Dotnet = (Get-Command -Name $Dotnet -CommandType Application | Select-Object -First 1).Source
+$OutputDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 $env:DOTNET_GENERATE_ASPNET_CERTIFICATE = 'false'
 $build = @('--configuration', 'Release', '--nologo', '-p:DebugType=none', "-p:RevitYear=$Year", "-p:RevitDir=$RevitDir")
 $installer = if ($Year -eq '2025') { 'RevitMCP-2025-Setup.exe' } else { 'RevitMCP-Setup.exe' }
@@ -54,7 +52,13 @@ $installer = if ($Year -eq '2025') { 'RevitMCP-2025-Setup.exe' } else { 'RevitMC
 $scratch = Join-Path $PSScriptRoot 'Installer\obj'
 $name = 'package-' + [Guid]::NewGuid().ToString('N')
 $work = (New-Item -ItemType Directory -Path (Join-Path $scratch $name)).FullName
+Push-Location -LiteralPath $work
 try {
+    # The selected SDK supplies the two compiler DLLs loaded inside Revit.
+    # Pin its major version even when both SDKs share the same dotnet.exe.
+    $sdk = if ($Year -eq '2025') { '8.0.100' } else { '10.0.100' }
+    @{ sdk = @{ version = $sdk; rollForward = 'latestFeature' } } |
+        ConvertTo-Json | Set-Content -LiteralPath (Join-Path $work 'global.json') -Encoding Ascii
     & $Dotnet build "$PSScriptRoot\Bridge\RevitMCP.Bridge.csproj" @build --output "$work\bridge"
     if ($LASTEXITCODE) { throw 'Bridge build failed.' }
     & $Dotnet build "$PSScriptRoot\Addin\RevitMCP.Addin.csproj" @build --output "$work\addin"
@@ -92,6 +96,7 @@ try {
     Write-Output "Created $($result.FullName) ($($result.Length) bytes)"
 }
 finally {
+    Pop-Location
     $folder = Get-Item -LiteralPath $work
     if ($folder.Parent.FullName -eq $scratch -and $folder.Name -eq $name -and
         !($folder.Attributes -band [IO.FileAttributes]::ReparsePoint)) {

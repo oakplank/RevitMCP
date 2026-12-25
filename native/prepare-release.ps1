@@ -1,6 +1,7 @@
 # Stage both installers from one clean native source archive.
 [CmdletBinding()]
 param(
+    [string]$OutputDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist'),
     [string]$Dotnet8 = "$env:ProgramW6432\dotnet\dotnet.exe",
     [string]$Dotnet10 = 'dotnet',
     [string]$Revit2025 = "$env:ProgramW6432\Autodesk\Revit 2025",
@@ -14,7 +15,7 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $props = [xml](Get-Content -LiteralPath "$PSScriptRoot\Directory.Build.props" -Raw)
 $version = [version]$props.Project.PropertyGroup.Version
-$dist = (New-Item -ItemType Directory -Force -Path "$repo\dist").FullName
+$dist = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
 $destination = Join-Path $dist "RevitMCP-$version-rc.$Candidate"
 if (Test-Path -LiteralPath $destination) { throw "Candidate already exists. Increase -Candidate to keep $destination." }
 $targets = @(
@@ -60,7 +61,11 @@ try {
     } finally { $zip.Dispose() }
     [IO.Compression.ZipFile]::ExtractToDirectory($archive, $work)
     $native = Join-Path $work 'native'
-    Copy-Item -LiteralPath "$native\RELEASE.md" -Destination $stage
+    # The standalone notes and the source archive must work offline even
+    # before a release tag exists. Keep the relative links inside the archive.
+    $notes = [IO.File]::ReadAllText("$native\RELEASE.md") -replace '\[([^\]]+)\]\(README\.md#[^)]+\)', '$1'
+    $notes = $notes.TrimEnd() + "`r`n`r`n" + 'For the full guide, open `native/README.md` in `RevitMCP-Native-Source.zip`.' + "`r`n"
+    [IO.File]::WriteAllText("$stage\RELEASE.md", $notes, [Text.UTF8Encoding]::new($false))
     foreach ($target in $targets) {
         $year = $target.Year
         $sdk = $target.Sdk
