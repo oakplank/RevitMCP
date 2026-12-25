@@ -15,7 +15,7 @@ internal static partial class BimCatalog
         var layout = PaperSettings();
         layout.Add("sheet_id", Id);
         yield return Op(topic, "get_sheet_layout",
-            "Read viewport title settings, scales and positions. A null label_mm means no label was measured. Measure schedule segments and title blocks. Check pinned, rotation and saved_position_id before moving. Pass placement_id to capture_revit_view.focus_ids, or use capture=compare with capture_view_id=sheet_id and capture_placement_id for edits. Report placement conflicts." + units,
+            "Read viewport titles, label_line_length_mm, scales and positions. A null label_mm means no label was measured. Measure schedule segments and title blocks. Check pinned, rotation and saved_position_id before moving. Pass placement_id to capture_revit_view.focus_ids, or use capture=compare with capture_view_id=sheet_id and capture_placement_id for edits. Report placement conflicts." + units,
             layout, ["sheet_id"]);
 
         var sheet = new Dictionary<string, object>
@@ -24,8 +24,8 @@ internal static partial class BimCatalog
         };
         yield return Op(topic, "create_sheet", "Create a native sheet. Use a loaded titleblock_id or exact type name. Omit for an unframed sheet.",
             new(sheet), ["sheet_name", "sheet_number"], BimAction.Preview);
-        yield return Op(topic, "update_sheet", "Rename or renumber an existing sheet.",
-            new() { ["sheet_id"] = Id, ["sheet_number"] = Str(), ["sheet_name"] = Str() }, ["sheet_id"], BimAction.Preview);
+        yield return Op(topic, "update_sheet", "Rename or renumber a sheet, or add one loaded title block to an unframed sheet. Paper starts at the sheet origin. Existing placements stay fixed. Check conflicts and outside_paper.",
+            new(sheet) { ["sheet_id"] = Id }, ["sheet_id"], BimAction.Preview);
         var item = ViewFields(new()
         {
             ["center_mm"] = Many(Num(), 2, 2), ["segment_index"] = Int(0, 1000), ["detach_saved_position_id"] = Id
@@ -44,7 +44,15 @@ internal static partial class BimCatalog
         move.Add("placement_id", Id);
         move.Add("detach_saved_position_id", Id);
         move.Add("center_mm", Many(Num(), 2, 2));
-        yield return Op(topic, "move_viewport", "Move an existing viewport or schedule by placement_id. Supply the new drawing center_mm, excluding its title. A Saved Position keeps a viewport fixed. Only to release that assignment, pass its exact saved_position_id from get_sheet_layout as detach_saved_position_id." + units,
-            move, ["placement_id", "center_mm"], BimAction.Preview);
+        move.Add("label_line_length_mm", Num(.1, 5000));
+        yield return Op(topic, "move_viewport", "Use placement_id with either center_mm to move a viewport or schedule, or label_line_length_mm alone to resize a viewport title line in place. Line length is measured from the Revit label origin. Check the printed end in the PDF. A Saved Position keeps a viewport fixed. Only to release that assignment when moving, pass its exact saved_position_id from get_sheet_layout as detach_saved_position_id." + units,
+            move, ["placement_id"], BimAction.Preview, args =>
+            {
+                bool resize = args.TryGetProperty("label_line_length_mm", out _);
+                if (resize == args.TryGetProperty("center_mm", out _))
+                    throw new ArgumentException("Supply exactly one of center_mm and label_line_length_mm.");
+                if (resize && args.TryGetProperty("detach_saved_position_id", out _))
+                    throw new ArgumentException("Omit detach_saved_position_id when resizing a title line. The Saved Position stays assigned.");
+            });
     }
 }

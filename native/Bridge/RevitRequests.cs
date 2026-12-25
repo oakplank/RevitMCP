@@ -100,7 +100,7 @@ internal static class RevitRequests
         ["get_sheet_layout"] = "review viewport positions|review drawing positions|sheet layout|overlap viewports|sheet contents",
         ["update_sheet"] = "rename sheet|renumber sheet|set sheet name|set sheet number|edit sheet number|edit sheet name",
         ["place_view_on_sheet"] = "place plan on sheet|place view on sheet|place schedule on sheet|drop plan on sheet|drop view on sheet",
-        ["move_viewport"] = "move drawing|move viewport|reposition plan",
+        ["move_viewport"] = "move drawing|move viewport|reposition plan|view title line|viewport title line",
         ["align_viewports"] = "align drawings|align plans|same spot on sheets|same position on sheets",
         ["remove_view_from_sheet"] = "unplace view|unplace schedule|remove viewport|remove view from sheet",
         ["paint_faces"] = "paint wall|paint floor|paint surface|finish on a wall face",

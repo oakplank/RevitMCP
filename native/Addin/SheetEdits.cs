@@ -22,7 +22,7 @@ internal static partial class ModelTools
             titleblock_id = t.Id.Value, family = t.FamilyName, name = ((Element)t).Name
         });
 
-    private static ViewSheet NewSheet(Document doc, JsonElement args)
+    private static ElementId SheetTitleBlock(Document doc, JsonElement args)
     {
         string? name = Text(args, "titleblock_name");
         bool byId = args.TryGetProperty("titleblock_id", out var key);
@@ -35,10 +35,34 @@ internal static partial class ModelTools
             if (types.Length != 1) throw new ArgumentException("Missing or ambiguous title block. Use list_title_blocks and titleblock_id.");
             block = types[0].Id;
         }
-        var sheet = ViewSheet.Create(doc, block);
+        return block;
+    }
+
+    private static ViewSheet NewSheet(Document doc, JsonElement args)
+    {
+        var sheet = ViewSheet.Create(doc, SheetTitleBlock(doc, args));
         NameSheet(sheet, args);
         doc.Regenerate();
         return sheet;
+    }
+
+    private static FamilyInstance AddSheetFrame(ViewSheet sheet, ElementId typeId)
+    {
+        if (sheet.IsPlaceholder) throw new ArgumentException("A placeholder sheet cannot host a title block.");
+        var doc = sheet.Document;
+        using var blocks = new FilteredElementCollector(doc);
+        if (blocks.OfCategory(BuiltInCategory.OST_TitleBlocks).OwnedByView(sheet.Id).WhereElementIsNotElementType().Any())
+            throw new ArgumentException("This sheet already has a title block. Inspect get_sheet_layout before changing the existing block.");
+        var type = (FamilySymbol)doc.GetElement(typeId);
+        if (!type.IsActive) type.Activate();
+        var block = doc.Create.NewFamilyInstance(XYZ.Zero, type, sheet);
+        doc.Regenerate();
+        // Title block insertion points vary. Keep existing drawings fixed and
+        // align the lower left of the new paper to the sheet coordinate origin.
+        using var box = block.get_BoundingBox(sheet) ?? throw new InvalidOperationException("Cannot measure the title block.");
+        var shift = new XYZ(-box.Min.X, -box.Min.Y, 0);
+        if (!shift.IsZeroLength()) ElementTransformUtils.MoveElement(doc, block.Id, shift);
+        return block;
     }
 
     private static void NameSheet(ViewSheet sheet, JsonElement args)
@@ -134,9 +158,23 @@ internal static partial class ModelTools
             gray.CopyPixels(pixels, w, 0);
             var cols = new int[w];
             var rows = new int[h];
+            // Keep the longest uninterrupted stroke. Summing dark pixels
+            // can join two aligned view titles or elevations into a false border.
+            var vertical = new int[w];
             for (int y = 0; y < h; y++)
+            {
+                int horizontal = 0;
                 for (int x = 0; x < w; x++)
-                    if (pixels[y * w + x] < 202) { cols[x]++; rows[y]++; }
+                {
+                    if (pixels[y * w + x] >= 202)
+                    {
+                        horizontal = vertical[x] = 0;
+                        continue;
+                    }
+                    cols[x] = Math.Max(cols[x], ++vertical[x]);
+                    rows[y] = Math.Max(rows[y], ++horizontal);
+                }
+            }
 
             static int Border(int[] counts, int length, bool reverse)
             {
@@ -161,6 +199,9 @@ internal static partial class ModelTools
         internal PaperBox Extent => Label is { } title ? Box.Union(title) : Box;
         internal long Id => Item.Id.Value;
         internal bool Fixed => Item.Pinned || SavedPositionId(Item) != null;
+        internal double? TitleLineLength => Label.HasValue && Item is Viewport vp &&
+            vp.Document.GetElement(vp.GetTypeId())?.get_Parameter(BuiltInParameter.VIEWPORT_ATTR_SHOW_EXTENSION_LINE)?.AsInteger() == 1
+                ? vp.LabelLineLength : null;
     }
 
     private static long? SavedPositionId(Element item)
@@ -296,6 +337,7 @@ internal static partial class ModelTools
                 title_on_sheet = i.Item is Viewport ? SheetTitle(view) : null,
                 title_override = i.Item is Viewport ? SheetTitleOverride(view) : null,
                 label_measured = i.Item is Viewport ? i.Label.HasValue : (bool?)null,
+                label_line_length_mm = i.TitleLineLength is double length ? Round(Math.Abs(length) * PaperMm) : (double?)null,
                 kind = i.Item is Viewport ? "viewport" : "schedule", pinned = i.Item.Pinned,
                 saved_position_id = SavedPositionId(i.Item), rotation = (i.Item as Viewport)?.Rotation.ToString(),
                 released_saved_position_id = released != null && released.TryGetValue(i.Id, out var saved) ? saved : (long?)null,
@@ -354,15 +396,31 @@ internal static partial class ModelTools
     private static BimResult EditSheet(UIDocument ui, string op, JsonElement args, CancellationToken token)
     {
         var doc = ui.Document;
-        if (op == "update_sheet" && !args.TryGetProperty("sheet_number", out _) && !args.TryGetProperty("sheet_name", out _))
-            throw new ArgumentException("Provide sheet_name or sheet_number.");
         var sheet = op switch
         {
             "create_sheet" => NewSheet(doc, args),
             "update_sheet" => Required<ViewSheet>(doc, args, "sheet_id"),
             _ => TargetSheet(doc, args)
         };
-        if (op == "update_sheet") NameSheet(sheet, args);
+        if (op == "update_sheet")
+        {
+            var typeId = SheetTitleBlock(doc, args);
+            if (typeId == ElementId.InvalidElementId && !args.TryGetProperty("sheet_number", out _) && !args.TryGetProperty("sheet_name", out _))
+                throw new ArgumentException("Provide sheet_name, sheet_number or a title block.");
+            NameSheet(sheet, args);
+            if (typeId != ElementId.InvalidElementId)
+            {
+                var block = AddSheetFrame(sheet, typeId);
+                return new(() =>
+                {
+                    var page = Paper(sheet, out bool measured);
+                    if (!block.IsValidObject || block.GetTypeId() != typeId || block.OwnerViewId != sheet.Id ||
+                        !measured || Math.Abs(page.Left) > .1 || Math.Abs(page.Bottom) > .1)
+                        throw new InvalidOperationException("Could not verify the new title block, its size and paper origin.");
+                    return SheetLayout(sheet, args);
+                }, ViewId: sheet.Id, ResultIds: [sheet.Id]);
+            }
+        }
         if (op is "update_sheet" or "create_sheet")
             return new(() => SheetLayout(sheet, args), ViewId: sheet.Id, ResultIds: [sheet.Id]);
         if (sheet.IsPlaceholder) throw new ArgumentException("A placeholder cannot host views.");
@@ -374,6 +432,28 @@ internal static partial class ModelTools
         var (frame, gap, _) = area;
         if (frame.Width <= 0 || frame.Height <= 0) throw new ArgumentException("No working area. Select a titleblock_id from list_title_blocks or reduce the margins.");
         var existing = SheetItems(sheet);
+        if (op == "move_viewport" && args.TryGetProperty("label_line_length_mm", out var length))
+        {
+            var id = ParseId(args.GetProperty("placement_id"));
+            var original = existing.FirstOrDefault(p => p.Id == id);
+            if (original?.Item is not Viewport vp)
+                throw new ArgumentException("Use the placement_id of a viewport. Schedules have no viewport title line.");
+            if (vp.Pinned) throw new ArgumentException($"Placement {original.Id} is pinned.");
+            if (original.TitleLineLength is not double current)
+                throw new ArgumentException("This viewport has no measured title or its type hides the extension line.");
+            // Revit measures from the label origin. Preserve the current direction and anchor.
+            var saved = SavedPositionId(vp);
+            var offset = vp.LabelOffset;
+            double desired = Math.CopySign(length.GetDouble() / PaperMm, current);
+            vp.LabelLineLength = desired;
+            return new(() =>
+            {
+                if (Math.Abs(vp.LabelLineLength - desired) * PaperMm > .01 ||
+                    !vp.LabelOffset.IsAlmostEqualTo(offset) || SavedPositionId(vp) != saved)
+                    throw new ArgumentException($"Revit did not retain the line length or position for placement {original.Id}.");
+                return SheetLayout(sheet, args, new() { [original.Id] = original.Box }, area);
+            }, ViewId: sheet.Id, ResultIds: [sheet.Id]);
+        }
         bool reflow = Text(args, "arrange") == "reflow";
         bool hasSingleSpec = !batch && new[] { "view_id", "view_name", "placement_id" }.Any(k => args.TryGetProperty(k, out _));
         if (!hasSingleSpec && args.TryGetProperty("detach_saved_position_id", out _))
