@@ -8,12 +8,12 @@ internal static class Program
 {
     private static readonly string Help = $"""
         RevitMCP for Revit {Target.Year}
-          RevitMCP.exe --stdio [--pid 1234] [--read-only | --no-code | --allow-code] [--compact | --direct] [--notes]
-          RevitMCP.exe --stdio --auto-build <document_id> [--compact | --direct]
-          RevitMCP.exe --stdio --auto-edit <document_id> [--compact | --direct]
+          RevitMCP.exe --stdio [--pid 1234] [--read-only | --no-code | --allow-code] [--discover | --compact | --direct] [--notes] [--defer-after seconds] [--workflows file.json]
+          RevitMCP.exe --stdio --auto-build <document_id> [--discover | --compact | --direct]
+          RevitMCP.exe --stdio --auto-edit <document_id> [--discover | --compact | --direct]
           RevitMCP.exe --doctor [--pid 1234]
           RevitMCP.exe --build-sample <document_id>
-          RevitMCP.exe --config [--pid 1234] [--read-only | --no-code | --allow-code] [--compact | --direct] [--notes]
+          RevitMCP.exe --config [--pid 1234] [--read-only | --no-code | --allow-code] [--discover | --compact | --direct] [--notes] [--defer-after seconds] [--workflows file.json]
           RevitMCP.exe --check-plan plan.json [--png review.png]
           RevitMCP.exe --version
 
@@ -27,8 +27,10 @@ internal static class Program
         It requires a fresh preview and disables C#. Get the current ID with --doctor.
         --allow-code exposes C# with Revit review. This flag never grants trust.
         --notes enables local encrypted project and user notes. Session notes need no flag.
-        --compact groups BIM operations by topic. --direct lists each operation.
-        --config defaults to --no-code --compact. Existing bare --stdio clients keep
+        --defer-after returns a job ID for Revit calls still running after 1 to 120 seconds. Use revit_job for the result.
+        --workflows reads a local library of named BIM previews at startup. Requires --discover and model access.
+        --discover finds operations on demand. --compact groups them by topic. --direct lists each operation.
+        --config defaults to --no-code --discover. Existing bare --stdio clients keep
         direct tools and reviewed C# for compatibility.
         """;
 
@@ -38,9 +40,10 @@ internal static class Program
         int? pid = null;
         string? autoBuild = null, autoEdit = null;
         bool notes = false;
+        int deferAfter = 0;
         AccessMode? access = null;
-        bool? compact = null;
-        string? mode = null;
+        ToolMode? tools = null;
+        string? mode = null, library = null;
         try
         {
             if (args is ["--version"])
@@ -86,6 +89,13 @@ internal static class Program
                     case "--config" or "--doctor" or "--stdio" when mode == null:
                         mode = args[i];
                         break;
+                    case "--defer-after" when deferAfter == 0 && i + 1 < args.Length &&
+                        int.TryParse(args[++i], out var seconds) && seconds is >= 1 and <= 120:
+                        deferAfter = seconds;
+                        break;
+                    case "--workflows" when library == null && i + 1 < args.Length:
+                        library = Path.GetFullPath(args[++i]);
+                        break;
                     case "--notes" when !notes:
                         notes = true;
                         break;
@@ -103,8 +113,13 @@ internal static class Program
                             _ => AccessMode.Model
                         };
                         break;
-                    case "--compact" or "--direct" when compact == null:
-                        compact = args[i] == "--compact";
+                    case "--discover" or "--compact" or "--direct" when tools == null:
+                        tools = args[i] switch
+                        {
+                            "--discover" => ToolMode.Discover,
+                            "--compact" => ToolMode.Compact,
+                            _ => ToolMode.Direct
+                        };
                         break;
                     case "--pid" when pid == null && i + 1 < args.Length &&
                         int.TryParse(args[++i], out var n) && n > 0:
@@ -114,7 +129,7 @@ internal static class Program
                         throw new ArgumentException(Help);
                 }
             }
-            if (notes && mode is not ("--stdio" or "--config")) throw new ArgumentException(Help);
+            if ((notes || deferAfter != 0) && mode is not ("--stdio" or "--config")) throw new ArgumentException(Help);
             if (autoEdit != null)
             {
                 int target = SamplePid(autoEdit);
@@ -131,10 +146,20 @@ internal static class Program
                 pid = target;
                 access = AccessMode.Model;
             }
+            IReadOnlyDictionary<string, SavedWorkflow>? workflows = null;
+            if (library != null)
+            {
+                tools ??= ToolMode.Discover;
+                if (mode is not ("--stdio" or "--config") || tools != ToolMode.Discover || access == AccessMode.ReadOnly)
+                    throw new ArgumentException("Use --workflows file.json with --discover and model access.");
+                workflows = SavedWorkflow.Load(library);
+            }
             if (mode == "--config")
             {
-                var flags = Target.LaunchArgs(access ?? AccessMode.Model, compact ?? true, pid);
-                var entry = new { command = Environment.ProcessPath, args = notes ? flags.Append("--notes").ToArray() : flags };
+                var flags = Target.LaunchArgs(access ?? AccessMode.Model, tools ?? ToolMode.Discover, pid, deferAfter);
+                if (notes) flags = [.. flags, "--notes"];
+                if (library != null) flags = [.. flags, "--workflows", library];
+                var entry = new { command = Environment.ProcessPath, args = flags };
                 Console.WriteLine(JsonSerializer.Serialize(new
                 {
                     mcpServers = new Dictionary<string, object> { [Target.ServerName] = entry }
@@ -157,7 +182,7 @@ internal static class Program
             }
 
             if (mode == null && !Console.IsInputRedirected) { Console.WriteLine(Help); return 0; }
-            var server = new McpServer(link.CallAsync, access ?? AccessMode.Code, pid, compact ?? false, autoBuild, autoEdit, notes);
+            var server = new McpServer(link.CallAsync, access ?? (tools == ToolMode.Discover ? AccessMode.Model : AccessMode.Code), pid, tools ?? ToolMode.Direct, autoBuild, autoEdit, notes, deferAfter, workflows);
             await server.RunAsync(Console.OpenStandardInput(), Console.OpenStandardOutput());
             return 0;
         }

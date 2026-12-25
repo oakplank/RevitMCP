@@ -13,7 +13,7 @@ internal sealed class BimTopic
     {
         members = tools.ToDictionary(t => t.Name);
         var names = members.Keys.ToArray();
-        Spec = new ToolSpec(name, description + " help=true lists inputs. Add operation for one schema. Run with operation and input.",
+        Spec = new ToolSpec(name, description,
             JsonSerializer.Serialize(new
             {
                 type = "object",
@@ -21,26 +21,26 @@ internal sealed class BimTopic
                 {
                     operation = new { type = "string", @enum = names },
                     input = new { type = "object" },
-                    help = new { type = "boolean" }
+                    help = new { type = "boolean" },
+                    schemas = new { type = "boolean" }
                 },
                 additionalProperties = false
             }));
     }
 
-    internal static BimTopic[] Create(bool readOnly = false)
+    internal static BimTopic[] Create(IReadOnlyDictionary<string, ToolSpec> allowed, bool readOnly)
     {
-        var reads = ModelCatalog.Tools.Append(HouseCatalog.Check).Append(HouseCatalog.Match)
-            .ToDictionary(t => t.Name);
+        var byTopic = BimCatalog.Entries.Values.Where(e => allowed.ContainsKey(e.Tool.Name))
+            .ToLookup(e => e.Topic, e => e.Tool);
         var topics = new List<BimTopic>();
         void Add(string name, string description, params string[] original)
         {
-            var members = original.Select(key => reads[key]).Concat(BimCatalog.Entries.Values
-                .Where(t => t.Topic == name && (!readOnly || t.Action == BimAction.Read)).Select(t => t.Tool)).ToArray();
+            var members = original.Select(key => allowed[key]).Concat(byTopic[name]).ToArray();
             if (members.Length != 0) topics.Add(new(name, description, members));
         }
         Add("bim_schedules", "Schedules, fields, filters, rows and placements. For instance counts use bim_elements.",
             "list_schedules", "get_schedule_info", "get_schedule_rows", "list_schedule_available_fields", "compare_schedule_fields");
-        Add("bim_elements", "Selection, reusable sets, properties, rooms, loaded family inspection, types and warnings. Filter or count by level, type or parameter.",
+        Add("bim_elements", "Filter, group and inspect elements, selection, families and warnings. Reuse result_handle for all matches across pages and tools.",
             "get_active_selection", "filter_elements", "summarize_elements", "get_element_properties", "list_family_types", "list_model_warnings");
         Add("bim_graphics", readOnly ? "Inspect view overrides, graphic precedence diagnostics and patterns." : "Graphics precedence diagnostics, element/category/subcategory overrides, patterns and temporary isolation.");
         Add("bim_views", "Views, sheets, screenshot-to-element mapping and visibility/occlusion diagnostics.", "get_active_view_info", "list_views", "list_sheets");
@@ -62,9 +62,18 @@ internal sealed class BimTopic
         var name = args.TryGetProperty("operation", out var key) ? key.GetString() : null;
         bool help = args.TryGetProperty("help", out var flag) && flag.GetBoolean();
         bool supplied = args.TryGetProperty("input", out var input);
+        bool all = args.TryGetProperty("schemas", out var schemas) && schemas.GetBoolean();
+        if (all && (name != null || help || supplied))
+            throw new ArgumentException("Use schemas=true alone for the entire topic.");
         if (name == null || help)
         {
             if (supplied) throw new ArgumentException("Use operation and input to run a query. Omit input when asking for help.");
+            if (name == null && !help && !all)
+                return (null, JsonSerializer.SerializeToElement(new
+                {
+                    topic = Spec.Name, operations = members.Keys,
+                    hint = "Use operation + help=true for one schema, or operation + input to run."
+                }));
             if (name == null && help)
             {
                 // Derive the index from the same schemas we validate. No model call or session state.

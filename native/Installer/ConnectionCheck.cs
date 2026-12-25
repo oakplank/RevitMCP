@@ -13,8 +13,8 @@ internal static class ConnectionCheck
         return new { id = level.Id.Value, elevation_ft = level.ProjectElevation };
         """;
 
-    internal static async Task<string> RunAsync(string command, AccessMode access, bool compact, bool preview,
-        CancellationToken stop, int? pid = null)
+    internal static async Task<string> RunAsync(string command, AccessMode access, ToolMode mode, bool preview,
+        CancellationToken stop, int? pid = null, int deferAfter = 0)
     {
         if (preview && access == AccessMode.ReadOnly) throw new InvalidOperationException("Inspect only cannot run a write check.");
         var utf8 = new UTF8Encoding(false);
@@ -24,14 +24,14 @@ internal static class ConnectionCheck
             RedirectStandardInput = true, StandardInputEncoding = utf8,
             RedirectStandardOutput = true, StandardOutputEncoding = utf8
         };
-        foreach (var flag in Target.LaunchArgs(access, compact, pid)) start.ArgumentList.Add(flag);
+        foreach (var flag in Target.LaunchArgs(access, mode, pid, deferAfter)) start.ArgumentList.Add(flag);
         using var bridge = Process.Start(start) ?? throw new IOException("Could not start the installed bridge.");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
         var token = deadline.Token;
         int id = 0;
         async Task<JsonElement> Request(string method, object parameters, int seconds = 12)
         {
-            deadline.CancelAfter(TimeSpan.FromSeconds(seconds));
+            if (seconds > 0) deadline.CancelAfter(TimeSpan.FromSeconds(seconds));
             string request = JsonSerializer.Serialize(new { jsonrpc = "2.0", id = ++id, method, @params = parameters });
             await bridge.StandardInput.WriteLineAsync(request.AsMemory(), token);
             var line = await bridge.StandardOutput.ReadLineAsync(token)
@@ -45,11 +45,28 @@ internal static class ConnectionCheck
         }
         async Task<JsonElement> Call(string name, object arguments)
         {
-            var result = await Request("tools/call", new { name, arguments }, name == "execute_revit_code" ? 175 : 12);
-            var data = result.GetProperty("structuredContent");
-            if (result.GetProperty("isError").GetBoolean())
-                throw new InvalidOperationException(data.GetProperty("error").GetString());
-            return data;
+            if (mode == ToolMode.Discover && name == "list_levels")
+            {
+                arguments = new { operation = name, input = arguments };
+                name = "revit_read";
+            }
+            // When jobs are enabled, let the add-in report the outcome of
+            // its 30-second queue deadline, even if another client is busy.
+            int seconds = name == "execute_revit_code" ? 175 : deferAfter > 0 ? 35 : 12;
+            var result = await Request("tools/call", new { name, arguments }, seconds);
+            while (true)
+            {
+                var data = result.GetProperty("structuredContent");
+                if (result.GetProperty("isError").GetBoolean())
+                    throw new InvalidOperationException(data.GetProperty("error").GetString());
+                if (deferAfter == 0 || !data.TryGetProperty("job_id", out var job)) return data;
+                // Wait on the same ticket. Keep the original deadline and
+                // never issue the operation a second time.
+                result = await Request("tools/call", new
+                {
+                    name = "revit_job", arguments = new { action = "result", job_id = job.GetString(), wait_seconds = 10 }
+                }, seconds: 0);
+            }
         }
         try
         {
@@ -58,15 +75,27 @@ internal static class ConnectionCheck
             await bridge.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}""");
             var tools = (await Request("tools/list", new { })).GetProperty("tools")
                 .EnumerateArray().Select(t => t.GetProperty("name").GetString()).ToHashSet();
-            if (!initialization.GetProperty("serverInfo").GetProperty("version").ValueEquals(Target.Version) ||
-                !tools.Contains("get_revit_project_info") || !tools.Contains("list_levels") ||
+            bool matches = mode switch
+            {
+                ToolMode.Discover => tools.Contains("find_revit_tools") && tools.Contains("revit_read") &&
+                    tools.Contains("revit_preview") == (access != AccessMode.ReadOnly) &&
+                    tools.Contains("revit_action") == (access != AccessMode.ReadOnly),
+                ToolMode.Compact => tools.Contains("list_levels") && tools.Contains("bim_project") && tools.Contains("bim_schedules"),
+                _ => tools.Contains("list_levels") && tools.Contains("get_revit_diagnostics") && tools.Contains("list_schedules")
+            };
+            if (!matches || !initialization.GetProperty("serverInfo").GetProperty("version").ValueEquals(Target.Version) ||
+                !tools.Contains("get_revit_project_info") || tools.Contains("revit_job") != (deferAfter > 0) ||
                 tools.Contains("execute_revit_code") != (access == AccessMode.Code) ||
-                tools.Contains("commit_bim_edit") != (access != AccessMode.ReadOnly) ||
-                !tools.Contains(compact ? "bim_project" : "get_revit_diagnostics") ||
-                !tools.Contains(compact ? "bim_schedules" : "list_schedules"))
+                tools.Contains("commit_bim_edit") != (access != AccessMode.ReadOnly))
                 throw new InvalidOperationException("The installed tools do not match the selected settings. Run Update or repair.");
+            if (mode == ToolMode.Discover)
+            {
+                var found = await Call("find_revit_tools", new { operation = "get_revit_diagnostics" });
+                if (!found.GetProperty("tool").ValueEquals("revit_read"))
+                    throw new InvalidOperationException("The installed bridge could not locate Revit diagnostics.");
+            }
             return preview && access == AccessMode.Model
-                ? await VerifyEditsAsync(Call, compact)
+                ? await VerifyEditsAsync(Call, mode)
                 : await VerifyAsync(Call, preview);
         }
         catch (OperationCanceledException) when (!stop.IsCancellationRequested)
@@ -85,7 +114,7 @@ internal static class ConnectionCheck
 
     // Use the same diagnostic as an MCP client. This opens and rolls back an
     // empty transaction. It does not change the model or request script trust.
-    internal static async Task<string> VerifyEditsAsync(Func<string, object, Task<JsonElement>> call, bool compact)
+    internal static async Task<string> VerifyEditsAsync(Func<string, object, Task<JsonElement>> call, ToolMode mode)
     {
         var before = await call("get_revit_project_info", new { });
         string? document = before.GetProperty("document_id").GetString();
@@ -93,9 +122,9 @@ internal static class ConnectionCheck
             throw new InvalidOperationException("Open a writable document to test edit access.");
         const string operation = "get_revit_diagnostics";
         var input = new { check_write_context = true };
-        var result = compact
-            ? await call("bim_project", new { operation, input })
-            : await call(operation, input);
+        var result = mode == ToolMode.Direct
+            ? await call(operation, input)
+            : await call(mode == ToolMode.Discover ? "revit_read" : "bim_project", new { operation, input });
         if (!result.GetProperty("project").GetProperty("document_id").ValueEquals(document) ||
             !result.GetProperty("editable").GetBoolean() || !result.GetProperty("write_probe").ValueEquals("rolled_back"))
             throw new InvalidOperationException("Could not confirm edit access. Finish any active Revit command and check the open document.");

@@ -16,6 +16,8 @@ internal sealed class Installation
     public string Command => Path.Combine(directory, "RevitMCP.exe");
     public bool Installed => File.Exists(receipt);
     public string? CompatibilityWarning { get; }
+    public string? LocationNotice { get; }
+    public bool Downgrade => Version.TryParse(InstalledVersion, out var installed) && installed > Version.Parse(Target.Version);
 
     public string? InstalledVersion
     {
@@ -48,24 +50,26 @@ internal sealed class Installation
         if (!Path.IsPathFullyQualified(local) || !Path.IsPathFullyQualified(roaming))
             throw new ArgumentException("Setup needs absolute paths for the current user's application folders.");
 
-        directory = Path.Combine(local, "RevitMCP", Target.Year.ToString());
+        directory = Path.GetFullPath(Path.Combine(local, "RevitMCP", Target.Year.ToString()));
         manifest = Path.Combine(roaming, "Autodesk", "Revit", "Addins", Target.Year.ToString(), "RevitMCP.addin");
         receipt = Path.Combine(directory, "RevitMCP.installed");
+        string revit = Path.Combine(root ?? Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            "Autodesk", $"Revit {Target.Year}", "Revit.exe");
+        if (!File.Exists(revit))
+            LocationNotice = $"Revit {Target.Year} was not found in the default folder. Check the year before installing.";
 #if REVIT2025
         // The 2025.5 update changed the host runtime without changing the add-in folder.
-        string revit = Path.Combine(root ?? Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-            "Autodesk", "Revit 2025", "Revit.exe");
         if (File.Exists(revit) && System.Diagnostics.FileVersionInfo.GetVersionInfo(revit) is
             { FileMajorPart: 25, FileMinorPart: >= 5 })
             CompatibilityWarning = "Revit 2025.5 or later uses .NET 10. This .NET 8 build has not been verified on that update.";
 #endif
     }
 
-    public string Config(AccessMode access = AccessMode.Model, bool compact = true) => JsonSerializer.Serialize(new
+    public string Config(AccessMode access = AccessMode.Model, ToolMode mode = ToolMode.Discover, int deferAfter = 0) => JsonSerializer.Serialize(new
     {
         mcpServers = new Dictionary<string, object>
         {
-            [Target.ServerName] = new { command = Command, args = Target.LaunchArgs(access, compact) }
+            [Target.ServerName] = new { command = Command, args = Target.LaunchArgs(access, mode, deferAfter: deferAfter) }
         }
     }, new JsonSerializerOptions { WriteIndented = true });
 
@@ -107,14 +111,16 @@ internal sealed class Installation
             command = Command,
             manifest_path = manifest,
             manifest_exists = File.Exists(manifest),
-            addin_locked = AddinLocked(),
+            addin_locked = Locked(Path.Combine(directory, "RevitMCP.Addin.dll")),
+            bridge_locked = Locked(Command) || Locked(Path.Combine(directory, "RevitMCP.dll")),
+            downgrade = Downgrade,
+            location_notice = LocationNotice,
             compatibility_warning = CompatibilityWarning
         };
     }
 
-    private bool AddinLocked()
+    private static bool Locked(string path)
     {
-        string path = Path.Combine(directory, "RevitMCP.Addin.dll");
         if (!File.Exists(path)) return false;
         try
         {
@@ -133,13 +139,23 @@ internal sealed class Installation
         }
     }
 
+    private XElement ReadManifest()
+    {
+        var xml = XElement.Load(manifest);
+        // Older custom roots may have used forward slashes in the assembly path.
+        var path = xml.Element("AddIn")?.Element("Assembly");
+        if (path is { HasElements: false } && path.Value.Contains('/'))
+            path.Value = path.Value.Replace('/', Path.DirectorySeparatorChar);
+        return xml;
+    }
+
     private bool IsForeignOrCorrupt()
     {
         try
         {
             if (!File.Exists(receipt) || File.ReadAllText(receipt) != AddinId) return true;
             if (!File.Exists(manifest)) return false;
-            var addin = XElement.Load(manifest).Element("AddIn");
+            var addin = ReadManifest().Element("AddIn");
             if (addin == null) return true;
             return addin.Element("AddInId")?.Value != AddinId ||
                 addin.Element("Assembly")?.Value != Path.Combine(directory, "RevitMCP.Addin.dll");
@@ -200,7 +216,7 @@ internal sealed class Installation
     internal void CheckInstallation()
     {
         if (!Installed || File.ReadAllText(receipt) != AddinId || !File.Exists(manifest) ||
-            !XNode.DeepEquals(XElement.Load(manifest), Manifest()))
+            !XNode.DeepEquals(ReadManifest(), Manifest()))
             throw new IOException("RevitMCP is missing or the add-in registration changed. Install or repair it first.");
         // Setup starts the installed bridge. Check the files against this package
         // instead of trusting a receipt or a filename alone.
@@ -233,7 +249,7 @@ internal sealed class Installation
         if (Installed ? File.ReadAllText(receipt) != AddinId : files.Keys.Any(File.Exists))
             throw new IOException($"Setup cannot identify the files in {directory}. Move them aside and try again.");
         var xml = Manifest();
-        if (File.Exists(manifest) && !XNode.DeepEquals(XElement.Load(manifest), xml))
+        if (File.Exists(manifest) && !XNode.DeepEquals(ReadManifest(), xml))
             throw new IOException($"Another manifest exists at {manifest}. Move it aside and try again.");
         if (!install && !Installed && !File.Exists(manifest)) return;
 
@@ -248,7 +264,8 @@ internal sealed class Installation
             if (!File.Exists(path)) continue;
             if ((File.GetAttributes(path) & (FileAttributes.ReadOnly | FileAttributes.ReparsePoint)) != 0)
                 throw new IOException($"Setup cannot replace a read-only file or link at {path}.");
-            using var check = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            if (Locked(path))
+                throw new IOException($"Setup cannot replace {Path.GetFileName(path)}. Close Revit and your MCP client, then try again.");
         }
 
         string suffix = "." + Guid.NewGuid().ToString("N");
