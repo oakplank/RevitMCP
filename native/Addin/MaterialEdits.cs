@@ -55,7 +55,7 @@ internal static partial class ModelTools
                 transparency && material.Transparency != alpha.GetInt32() || shininess && material.Shininess != shine.GetInt32() ||
                 smoothness && material.Smoothness != smooth.GetInt32())
                 throw new InvalidOperationException("Revit did not retain all material settings.");
-            return new { before, material = MaterialDetails(material) };
+            return new { before, material = MaterialDetails(material), affects_all_uses = !create };
         }
         return new(Read, ResultIds: [material.Id]);
     }
@@ -80,7 +80,8 @@ internal static partial class ModelTools
             using var after = type.GetCompoundStructure();
             if (after == null || !after.GetLayers().Select(l => l.MaterialId).SequenceEqual(expected))
                 throw new InvalidOperationException("Revit did not retain the material layer assignments.");
-            return new { type_id = type.Id.Value, name = TypeName(type), layers = after.GetLayers().Select((l, i) =>
+            return new { type_id = type.Id.Value, name = TypeName(type), affects_all_instances = true,
+                layers = after.GetLayers().Select((l, i) =>
                 new { index = i, function = l.Function.ToString(), width_ft = l.Width,
                     previous_material_id = IdValue(original[i]), material_id = IdValue(l.MaterialId), material = doc.GetElement(l.MaterialId)?.Name }).ToArray() };
         }

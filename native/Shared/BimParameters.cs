@@ -5,7 +5,8 @@ namespace RevitMCP;
 internal static partial class BimCatalog
 {
     private static object Value => new { type = new[] { "string", "integer", "number", "boolean" }, maxLength = 16_384 };
-    private static object Units => One("internal", "mm", "cm", "m", "in", "ft", "m2", "ft2", "m3", "ft3", "deg", "rad", "display");
+    private static string[] QuantityUnits => ["mm", "cm", "m", "in", "ft", "m2", "ft2", "m3", "ft3"];
+    private static object Units => One(["internal", .. QuantityUnits, "deg", "rad", "display"]);
 
     private static IEnumerable<BimOperation> ParameterTools()
     {
@@ -29,8 +30,9 @@ internal static partial class BimCatalog
         one.Add("element_id", Id);
         edit.Add("updates", Many(Obj(one, "element_id", "parameter_name", "new_value"), 2000));
         edit.Add("allow_type_edit", Flag);
+        edit.Add("max_results", Int(1, 500));
         yield return Op(topic, "update_element_parameters",
-            "Set one parameter on targets or supply individual updates. Use exact name, built-in key, GUID or id:<parameter_id>. Use an explicit unit for doubles or unit=display with formatted text. expected_value checks the raw old value. Type writes need an explicit type ID and allow_type_edit=true.",
+            "Set one parameter on targets or supply individual updates. Use exact name, built-in key, GUID or id:<parameter_id>. Use an explicit unit for doubles or unit=display with formatted text. expected_value always checks the raw old value in internal units, e.g. feet for length. unit applies to new_value only. Type writes need an explicit type ID and allow_type_edit=true. max_results limits displayed updates only.",
             edit, action: BimAction.Preview, check: args =>
             {
                 if (!args.TryGetProperty("updates", out _))
@@ -39,7 +41,7 @@ internal static partial class BimCatalog
                     if (!args.TryGetProperty("parameter_name", out _) || !args.TryGetProperty("new_value", out _))
                         throw new ArgumentException("Provide parameter_name and new_value.");
                 }
-                else if (args.EnumerateObject().Any(p => !PreviewField(p.Name) && p.Name is not ("updates" or "allow_type_edit")))
+                else if (args.EnumerateObject().Any(p => !PreviewField(p.Name) && p.Name is not ("updates" or "allow_type_edit" or "max_results")))
                     throw new ArgumentException("Use updates alone, without bulk targets or values.");
             });
 

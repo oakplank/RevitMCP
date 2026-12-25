@@ -5,9 +5,12 @@ namespace RevitMCP.Addin;
 
 internal static partial class ModelTools
 {
-    private sealed record Term(string Kind, string Name, long? Id = null, string? Key = null, string? Category = null, string? Family = null)
+    private sealed record Term(string Kind, string Name, long? Id = null, string? Key = null, string? Category = null, string? Family = null,
+        object? Collection = null)
     {
-        internal object Data => new { kind = Kind, name = Name, id = Id, key = Key, category = Category, family = Family };
+        internal object Data => Kind == "sheet"
+            ? new { kind = Kind, name = Name, id = Id, key = Key, sheet_collection = Collection }
+            : new { kind = Kind, name = Name, id = Id, key = Key, category = Category, family = Family };
     }
 
     private static object ProjectNames(Document doc, JsonElement args, CancellationToken token)
@@ -46,7 +49,7 @@ internal static partial class ModelTools
                 if (view.IsTemplate) continue;
                 if (view is ViewSheet sheet)
                 {
-                    if (Need("sheet")) rows.Add(new("sheet", sheet.Name, sheet.Id.Value, sheet.SheetNumber));
+                    if (Need("sheet")) rows.Add(new("sheet", sheet.Name, sheet.Id.Value, sheet.SheetNumber, Collection: SheetCollectionInfo(sheet)));
                 }
                 else if (Need("view")) rows.Add(new("view", view.Name, view.Id.Value, Category: view.ViewType.ToString()));
             }
@@ -59,12 +62,14 @@ internal static partial class ModelTools
         }
 
         var cat = Text(args, "category_name") is { } name ? CategoryId(doc, name) : null;
+        bool needsCategory = false;
         if (resolve && Text(input, "category_name") is { } query)
         {
             var exact = rows.Where(t => t.Kind == "category" && NameScore(t, query) == 0).ToArray();
             if (exact.Length == 1) cat = new ElementId(exact[0].Id!.Value);
+            else needsCategory = true;
         }
-        if (Need("family") || Need("type"))
+        if (!needsCategory && (Need("family") || Need("type")))
         {
             using var types = new FilteredElementCollector(doc);
             types.WhereElementIsElementType();
@@ -79,28 +84,74 @@ internal static partial class ModelTools
             }
         }
 
+        string? search = Text(args, "name_contains");
+        long? selector = ParameterSelectorId(search);
         var owners = new HashSet<long>();
-        bool sampled = Need("parameter") && !args.TryGetProperty("element_ids", out _);
-        if (Need("parameter"))
+        bool fields = !needsCategory && Need("parameter");
+        bool sampled = fields && !args.TryGetProperty("element_ids", out _);
+        bool limited = false;
+        var targetIds = fields && !sampled ? Ids(args, "element_ids").Distinct().ToArray() : [];
+        // For explicit targets retain the mapping to each element. A union
+        // alone cannot establish that a field is present on every target.
+        var byElement = new Dictionary<long, HashSet<long>>();
+        if (fields)
         {
+            var requested = questions.Where(q => q.Kind == "parameter").Select(q => ParameterSelectorId(q.Query))
+                .Append(selector).OfType<long>().Distinct().ToArray();
             void Read(Element e)
             {
                 if (!owners.Add(e.Id.Value)) return;
-                foreach (Parameter p in e.Parameters)
+                if (!sampled) byElement[e.Id.Value] = [];
+                foreach (Parameter p in AvailableParameters(e, requested))
                 {
                     token.ThrowIfCancellationRequested();
-                    string key = p.Definition is InternalDefinition d && d.BuiltInParameter != BuiltInParameter.INVALID
-                        ? d.BuiltInParameter.ToString() : p.IsShared ? p.GUID.ToString() : $"id:{p.Id.Value}";
-                    rows.Add(new("parameter", p.Definition.Name, p.Id.Value, key));
+                    rows.Add(new("parameter", p.Definition.Name, p.Id.Value, ParameterKey(p)));
+                    if (!sampled) byElement[e.Id.Value].Add(p.Id.Value);
                 }
-                if (e is not ElementType && doc.GetElement(e.GetTypeId()) is ElementType t) Read(t);
+                if (e is not ElementType && doc.GetElement(e.GetTypeId()) is ElementType t)
+                {
+                    Read(t);
+                    if (!sampled) byElement[e.Id.Value].UnionWith(byElement[t.Id.Value]);
+                }
             }
             if (!sampled)
-                foreach (long id in Ids(args, "element_ids"))
-                    Read(doc.GetElement(new ElementId(id)) ?? throw new ArgumentException($"Missing parameter owner {id}."));
+            {
+                foreach (long id in targetIds)
+                {
+                    var owner = doc.GetElement(new ElementId(id)) ?? throw new ArgumentException($"Missing parameter owner {id}.");
+                    if (cat != null && owner.Category?.Id != cat)
+                        throw new ArgumentException($"Element {id} ({owner.Category?.Name ?? "no category"}) is outside category_name. Check the IDs or omit category_name.");
+                    Read(owner);
+                }
+            }
+            else if (cat != null)
+            {
+                // A category can contain families with different parameters.
+                // A project definition alone is no evidence that this category uses it.
+                var seen = new HashSet<long>();
+                using var instances = new FilteredElementCollector(doc);
+                int scanned = 0;
+                foreach (var instance in instances.OfCategoryId(cat).WhereElementIsNotElementType())
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (++scanned > 2048) { limited = true; break; }
+                    if (!seen.Add(instance.GetTypeId().Value)) continue;
+                    if (seen.Count > 32) { limited = true; break; }
+                    Read(instance);
+                }
+                if (seen.Count == 0)
+                {
+                    using var types = new FilteredElementCollector(doc);
+                    foreach (var type in types.OfCategoryId(cat).WhereElementIsElementType())
+                    {
+                        if (owners.Count == 32) { limited = true; break; }
+                        Read(type);
+                    }
+                }
+            }
             else
             {
-                ElementId[] ids = cat != null ? [cat] : new[]
+                ElementId[] ids = new[]
                 {
                     BuiltInCategory.OST_Walls, BuiltInCategory.OST_Doors, BuiltInCategory.OST_Windows, BuiltInCategory.OST_Rooms,
                     BuiltInCategory.OST_Floors, BuiltInCategory.OST_Furniture, BuiltInCategory.OST_MechanicalEquipment,
@@ -124,16 +175,33 @@ internal static partial class ModelTools
                 }
             }
         }
+        long[] Missing(Term term) => term.Kind == "parameter" && term.Id is long id
+            ? targetIds.Where(e => !byElement[e].Contains(id)).ToArray() : [];
+
+        object Data(Term term)
+        {
+            if (term.Kind != "parameter" || targetIds.Length == 0) return term.Data;
+            var missing = Missing(term);
+            return new
+            {
+                kind = term.Kind, name = term.Name, id = term.Id, key = term.Key,
+                matched_count = targetIds.Length - missing.Length, missing_element_ids = missing
+            };
+        }
+
+        const string coverage = "parameter_owner_ids lists all scanned elements and types. missing_element_ids lists targets without that key on the element or its type.";
         var sorted = rows.OrderBy(t => t.Kind, StringComparer.Ordinal).ThenBy(t => t.Name, StringComparer.OrdinalIgnoreCase)
             .ThenBy(t => t.Id).ThenBy(t => t.Category, StringComparer.Ordinal).ToArray();
         if (!resolve)
         {
-            string? search = Text(args, "name_contains");
-            var matching = sorted.Where(t => Contains(t.Name, search) || Contains(t.Key, search) || Contains(t.Family, search)).ToArray();
-            var reply = Page(args, "entries", matching, t => t.Data, 50);
+            var matching = sorted.Where(t => Contains(t.Name, search) || Contains(t.Key, search) || Contains(t.Family, search) ||
+                t.Kind == "parameter" && selector != null && t.Id == selector).ToArray();
+            var reply = Page(args, "entries", matching, Data, 50);
             reply["counts"] = matching.GroupBy(t => t.Kind).ToDictionary(g => g.Key, g => g.Count());
             reply["parameter_sampled"] = sampled;
+            if (limited) reply["parameter_sample_limited"] = true;
             reply["parameter_owner_ids"] = owners.Order().ToArray();
+            if (targetIds.Length > 0) reply["note"] = coverage;
             return reply;
         }
         int take = Number(args, "limit", 5);
@@ -142,24 +210,32 @@ internal static partial class ModelTools
         var matches = questions.Distinct().Select(q =>
         {
             token.ThrowIfCancellationRequested();
+            bool deferred = needsCategory && q.Kind is "family" or "type" or "parameter";
             var choices = subset[q.Kind].AsEnumerable();
             if (q.Kind == "type" && familyName != null)
                 choices = choices.Where(t => string.Equals(t.Family, familyName, StringComparison.OrdinalIgnoreCase));
-            var ranked = choices.Select(t => (Item: t, Rank: NameScore(t, q.Query))).Where(t => t.Rank < 5)
+            var id = q.Kind == "parameter" ? ParameterSelectorId(q.Query) : null;
+            var lookup = q.Kind == "parameter" && Guid.TryParse(q.Query, out var guid) ? guid.ToString() : q.Query;
+            var ranked = choices.Select(t => (Item: t, Rank: id != null && t.Id == id ? 0 : NameScore(t, lookup))).Where(t => t.Rank < 5)
                 .OrderBy(t => t.Rank).ThenBy(t => t.Item.Name.Length).ToArray();
             int exact = ranked.Count(r => r.Rank == 0);
+            bool someMissing = exact == 1 && Missing(ranked[0].Item).Length > 0;
             return new
             {
-                kind = q.Kind, query = q.Query, status = exact == 1 ? "exact" : exact > 1 ? "ambiguous" :
+                kind = q.Kind, query = q.Query, status = deferred ? "needs_category" : someMissing ? "some_missing" : exact == 1 ? "exact" : exact > 1 ? "ambiguous" :
                     ranked.Length == 0 ? "missing" : "candidates",
-                resolved = exact == 1 ? ranked[0].Item.Data : null, exact_count = exact, total = ranked.Length,
-                candidates = ranked.Take(take).Select(t => t.Item.Data).ToArray()
+                resolved = exact == 1 && !someMissing ? Data(ranked[0].Item) : null, exact_count = deferred ? (int?)null : exact,
+                total = deferred ? (int?)null : ranked.Length,
+                candidates = ranked.Take(take).Select(t => Data(t.Item)).ToArray()
             };
         }).ToArray();
         return new
         {
-            status = "success", results = matches, parameter_sampled = sampled, parameter_owner_ids = owners.Order().ToArray(),
-            note = "Resolve means a unique exact name or key among listed candidates. Check parameter keys on each owner before editing."
+            status = "success", results = matches, parameter_sampled = sampled, parameter_sample_limited = limited,
+            parameter_owner_ids = owners.Order().ToArray(),
+            note = needsCategory ? "Choose an exact category name or OST_ key. Family, type and parameter lookups need that category." :
+                sampled ? "Parameter names are sampled. Check the target element_ids before editing. Use the returned keys." :
+                fields ? coverage + " Use the key. Display names are case-sensitive." : null
         };
     }
 
@@ -168,7 +244,7 @@ internal static partial class ModelTools
         int Rank(string? name)
         {
             if (string.IsNullOrEmpty(name)) return 5;
-            if (name.Equals(query, StringComparison.OrdinalIgnoreCase)) return 0;
+            if (name.Equals(query, term.Kind == "parameter" ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase)) return 0;
             if (name.StartsWith(query, StringComparison.OrdinalIgnoreCase)) return 1;
             if (name.Contains(query, StringComparison.OrdinalIgnoreCase)) return 2;
             var words = query.Split([' ', '-', '_'], StringSplitOptions.RemoveEmptyEntries);

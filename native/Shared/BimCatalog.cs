@@ -10,9 +10,12 @@ internal sealed record BimOperation(string Topic, BimAction Action, ToolSpec Too
 
 internal static partial class BimCatalog
 {
+    internal const string PreviewNote = " Preview rolls back. Inspect the result, then use commit_bim_edit with the token.";
     internal static bool PreviewField(string name) =>
-        name is "document_id" or "capture" or "capture_view_id" or "capture_placement_id" or "pixel_size";
+        name is "document_id" or "capture" or "capture_view_id" or "capture_placement_id" or "pixel_size" or "verify_snapshot_id" or "allow_clear_redo";
 
+    // A project can have a real phase with ElementId 0.
+    private static object NonnegativeId => new { type = new[] { "integer", "string" }, minimum = 0, minLength = 1, maxLength = 19 };
     private static object Id => new { type = new[] { "integer", "string" }, minimum = 1, minLength = 1, maxLength = 19 };
     private static object Flag => new { type = "boolean" };
     private static object Str(int max = 256, int min = 1) => new { type = "string", minLength = min, maxLength = max };
@@ -23,14 +26,32 @@ internal static partial class BimCatalog
     private static object Obj(Dictionary<string, object> fields, params string[] required) =>
         new { type = "object", properties = fields, required, additionalProperties = false };
 
-    private static Dictionary<string, object> Page() => new()
+    // Keep the field's validation rules when adding help for a single-input lookup.
+    private static object WithHelp(object schema, string description)
     {
-        ["limit"] = Int(1, 500), ["offset"] = Int(0, int.MaxValue)
+        var field = JsonSerializer.SerializeToNode(schema)!.AsObject();
+        field["description"] = description;
+        return field;
+    }
+
+    private static Dictionary<string, object> Page(int minimum = 1) => new()
+    {
+        ["limit"] = Int(minimum, 500), ["offset"] = Int(0, int.MaxValue)
     };
 
-    private static Dictionary<string, object> Targets(bool page = false)
+    internal const string SetHelp = "Returns 5 rows by default and a result_handle for all matches up to 50,000. Use limit=0 for no rows, store=false to skip storage or store=true to reserve the set.";
+
+    internal const string FilterHelp = " label names a saved set. verify_on_edit rechecks the filter before edits (default on with --discover). False keeps fixed IDs.";
+
+    private static void FilterFields(Dictionary<string, object> fields)
     {
-        var fields = page ? Page() : [];
+        fields.Add("label", Str(80));
+        fields.Add("verify_on_edit", Flag);
+    }
+
+    private static Dictionary<string, object> Targets(bool page = false, int minimum = 1)
+    {
+        var fields = page ? Page(minimum) : [];
         fields.Add("element_ids", Many(Id, 5000));
         fields.Add("result_handle", Str(64));
         fields.Add("use_active_selection", Flag);
@@ -44,6 +65,9 @@ internal static partial class BimCatalog
             throw new ArgumentException("Supply exactly one of element_ids, result_handle or use_active_selection=true.");
     }
 
+    internal static bool AnnotationDetail(string name) => name is "create_dimension" or "create_text_note"
+        or "draw_detail_lines" or "update_annotation" or "tag_elements_by_id" or "tag_all_in_view" or "tag_rooms";
+
     private static BimOperation Op(string topic, string name, string description,
         Dictionary<string, object> fields, string[]? required = null, BimAction action = BimAction.Read,
         Action<JsonElement>? check = null)
@@ -56,7 +80,12 @@ internal static partial class BimCatalog
         }
         if (action == BimAction.Preview)
         {
-            fields.Add("capture", One("none", "active", "3d", "both", "target", "compare"));
+            string[] modes = ["none", "active", "3d", "both", "target", "compare"];
+            bool detail = AnnotationDetail(name) || name == Workflow;
+            fields.Add("capture", One(detail ? [.. modes, "detail"] : modes));
+            if (detail) description += " capture=detail frames edited annotations in the final plan, section or elevation.";
+            fields.Add("verify_snapshot_id", Str(32, 32));
+            fields.Add("allow_clear_redo", Flag);
             fields.Add("capture_view_id", Id);
             fields.Add("capture_placement_id", Id);
             var validate = check;
@@ -71,7 +100,7 @@ internal static partial class BimCatalog
                     throw new ArgumentException("Use capture_placement_id with capture=compare and the sheet's capture_view_id.");
             };
             fields.Add("pixel_size", Int(256, 2048));
-            description += " Preview rolls back. Inspect the result, then use commit_bim_edit with the token.";
+            description += PreviewNote;
         }
         return new(topic, action, new(name, description, JsonSerializer.Serialize(Obj(fields, required)), check));
     }
@@ -99,22 +128,28 @@ internal static partial class BimCatalog
         foreach (var op in FamilyTools()) yield return op;
         foreach (var op in ProWorkflowTools()) yield return op;
         const string elements = "bim_elements";
-        yield return Op(elements, "store_elements", "Keep a snapshot of IDs from an explicit list or selection. The handle belongs to this connection and document.",
-            Targets(true), check: CheckTargets);
-        yield return Op(elements, "list_stored_elements", "List this connection's last 12 sets. Use get_element_properties with a result_handle to page through members.", new());
-        var active = ViewFields(Page());
+        var store = Targets(page: true, minimum: 0);
+        store.Add("label", Str(80));
+        store.Add("snapshot", Flag);
+        yield return Op(elements, "store_elements", "Reserve a set on this connection and document. Use limit=0 for no rows. A result_handle keeps its filter guard unless snapshot=true explicitly freezes the original IDs.",
+            store, check: CheckTargets);
+        yield return Op(elements, "list_stored_elements", "Recover this connection's sets and labels. Supply a result_handle to inspect the original filter and check membership. If current=false, refresh the filter. A missing or replaced element identifies the stale_source_handle to refresh first.",
+            new() { ["result_handle"] = Str(64) });
+        var active = ViewFields(Page(0));
         active.Add("category_names", Many(Str(), 50));
         active.Add("store", Flag);
         active.Add("parameter_names", Many(Str(), 50));
-        yield return Op(elements, "get_active_view_elements", "Read instances in the active view or a specified view. Set store=true to retain all matches, including later pages.", active);
-        var filter = Page();
+        FilterFields(active);
+        yield return Op(elements, "get_active_view_elements", "Read instances in the active view or a specified view. " + SetHelp + FilterHelp, active);
+        var filter = Page(0);
+        FilterFields(filter);
         filter.Add("result_handle", Str(64));
         filter.Add("parameter_name", Str());
-        filter.Add("operator", One("equals", "not_equals", "contains", "starts_with", "ends_with", "blank", "missing", "populated", "ambiguous"));
+        filter.Add("operator", One("equals", "not_equals", "contains", "starts_with", "ends_with", "blank", "missing", "blank_or_missing", "populated", "ambiguous"));
         filter.Add("values", Many(Str(2048), 100));
         filter.Add("case_sensitive", Flag);
         yield return Op(elements, "filter_stored_elements_by_parameter",
-            "Make a new set using displayed parameter values. Default equals any value, case-insensitive. not_equals excludes blanks, missing and ambiguous parameters.",
+            "Make a new set using displayed values. Default equals any value, case-insensitive. not_equals excludes blanks and missing fields. Use blank_or_missing for all unset values. Duplicate names must agree for text comparisons." + FilterHelp,
             filter, ["result_handle", "parameter_name"]);
     }
 

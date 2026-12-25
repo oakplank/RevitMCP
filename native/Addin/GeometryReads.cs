@@ -9,25 +9,38 @@ internal static partial class ModelTools
     private static object GeometryPage(UIDocument ui, BimSession session, string op, JsonElement args, CancellationToken token)
     {
         var doc = session.Document;
-        var ids = session.Resolve(ui, args, token, op == "find_intersections" ? 50 : 50_000);
+        var ids = session.Resolve(ui, args, token);
+        if (op == "find_intersections") return Intersections(session, ids, args, token);
         var hosts = op == "get_element_relationships" && Flag(args, "include_dependents")
             ? HostedFamilies(doc, ids.Skip(Number(args, "offset", 0)).Take(Number(args, "limit", 25)), token)
             : null;
+        int inconclusive = 0;
+        var openingCounts = new Dictionary<string, int>();
         var data = Page(args, "elements", ids, id =>
         {
             token.ThrowIfCancellationRequested();
             var e = doc.GetElement(id) ?? throw new ArgumentException($"Missing element {id.Value}.");
+            if (op == "check_wall_openings")
+            {
+                var check = WallOpening.Inspect(e);
+                openingCounts[check.Status] = openingCounts.GetValueOrDefault(check.Status) + 1;
+                if (check.Status is "unknown" or "unconfirmed") inconclusive++;
+                return new { element_id = e.Id.Value, host_id = (e as FamilyInstance)?.Host?.Id.Value, opening = check.Report() };
+            }
             return op switch
             {
                 "get_element_locations" => Placement(e, args),
                 "get_element_relationships" => Relationships(e, args, hosts),
-                "check_wall_openings" => new { element_id = e.Id.Value, host_id = (e as FamilyInstance)?.Host?.Id.Value, opening = WallOpening.Inspect(e).Report() },
                 "get_related_element_properties" => RelatedParameters(e, args),
                 "get_element_materials" => Materials(e),
-                "find_intersections" => Intersections(e, args),
                 _ => throw new ArgumentException("Unknown geometry query.")
             };
         }, 25);
+        if (op == "check_wall_openings")
+        {
+            data["status_counts"] = openingCounts;
+            Coverage(data, ids.Length, inconclusive, []);
+        }
         if (op == "get_element_locations") data["length_unit"] = Text(args, "length_unit") ?? "ft";
         return data;
     }
@@ -186,21 +199,249 @@ internal static partial class ModelTools
         };
     }
 
-    private static object Intersections(Element e, JsonElement args)
+    private static void Coverage(Dictionary<string, object?> page, int sources, int inconclusive, List<string> notes)
     {
-        if (!ElementIntersectsFilter.IsElementSupported(e))
-            return new { element_id = e.Id.Value, supported = false, reason = "Unsupported Revit interference source." };
-        var doc = e.Document;
-        var categories = Names(args, "category_names").Select(name => CategoryId(doc, name)).ToArray();
-        using var collector = args.TryGetProperty("view_id", out var id)
-            ? new FilteredElementCollector(doc, new ElementId(ParseId(id))) : new FilteredElementCollector(doc);
-        using var filter = new ElementIntersectsElementFilter(e);
-        int max = Number(args, "max_hits", 50);
-        var items = collector.WhereElementIsNotElementType().WherePasses(new ElementMulticategoryFilter(categories))
-            .WherePasses(filter).Where(x => x.Id != e.Id).Take(max + 1).ToArray();
-        return new
+        int count = (int)page["count"]!;
+        page["checked"] = count - inconclusive;
+        page["not_checked"] = sources - count + inconclusive;
+        if (count < sources) notes.Add($"{sources - count} sources outside this page. Check all pages starting at offset 0.");
+        if (inconclusive != 0) notes.Add($"{inconclusive} sources have no conclusive check. Inspect their individual results.");
+        page["complete"] = notes.Count == 0;
+        if (notes.Count > 0) page["coverage_note"] = string.Join(" ", notes);
+    }
+
+    // The selection can change even when no transaction changed the model.
+    // Bind subsequent pages to the ordered sources and the exact target placement.
+    private static string IntersectionScan(BimSession session, long revision, ElementId[] ids, JsonElement args,
+        ElementId? viewId, RevitLinkInstance? link, Document target, Transform? placement,
+        long[]? viewTargets, IEnumerable<int> closedWorksets)
+    {
+        static double[] Coordinates(XYZ point) => [point.X, point.Y, point.Z];
+        using var version = link == null ? null : Document.GetDocumentVersion(target);
+        var scope = JsonSerializer.SerializeToUtf8Bytes(new
         {
-            element_id = e.Id.Value, supported = true, hits = items.Take(max).Select(Identity).ToArray(), truncated = items.Length > max
-        };
+            session.BoundId, revision, sources = ids.Select(i => i.Value), view = viewId?.Value,
+            max_hits = Number(args, "max_hits", 50), viewTargets, closedWorksets,
+            categories = Names(args, "category_names").Order(StringComparer.OrdinalIgnoreCase),
+            link = link?.Id.Value, document = link == null ? null : DocumentId(target),
+            version = version?.VersionGUID, saves = version?.NumberOfSaves,
+            transform = placement == null ? null : new[] { Coordinates(placement.Origin),
+                Coordinates(placement.BasisX), Coordinates(placement.BasisY), Coordinates(placement.BasisZ) }
+        });
+        string scan = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(scope).AsSpan(0, 12));
+        if (Text(args, "scan_id") is { } expected && expected != scan)
+            throw new ArgumentException("The intersection scan changed. Check the model, link, selection and scope. Discard earlier pages and start at offset 0 without scan_id.");
+        return scan;
+    }
+
+    private static object Intersections(BimSession session, ElementId[] ids, JsonElement args, CancellationToken token)
+    {
+        var doc = session.Document;
+        var link = args.TryGetProperty("link_instance_id", out _) ? Required<RevitLinkInstance>(doc, args, "link_instance_id") : null;
+        var target = link == null ? doc : LoadedLink(link);
+        using var placement = link?.GetTransform();
+        using var toLink = placement?.Inverse;
+        var viewId = args.TryGetProperty("view_id", out var view) ? new ElementId(ParseId(view)) : null;
+        if (viewId != null && !FilteredElementCollector.IsViewValidForElementIteration(doc, viewId))
+            throw new ArgumentException($"Cannot check targets in view {viewId.Value}. Use a host model view.");
+        long revision = session.Revision();
+        FilteredElementCollector Candidates() => viewId == null ? new(target) : new(doc, viewId);
+
+        // IsElementSupported alone can accept a level. The interference filter also
+        // checks its category. Test target categories once, outside the source loop.
+        var targets = new HashSet<ElementId>();
+        var unsupported = new List<string>();
+        var empty = new List<string>();
+        foreach (string name in Names(args, "category_names").Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            token.ThrowIfCancellationRequested();
+            var category = CategoryId(target, name);
+            using var probe = Candidates();
+            var sample = probe.WhereElementIsNotElementType().OfCategoryId(category).FirstElement();
+            if (sample == null) empty.Add(name);
+            else if (!ElementIntersectsFilter.IsCategorySupported(sample)) unsupported.Add(name);
+            else targets.Add(category);
+        }
+
+        int skipped = 0, invalidSources = 0, sourcesWithHits = 0, reportedHits = 0;
+        bool truncated = false;
+        int max = Number(args, "max_hits", 50);
+        using var categories = targets.Count == 0 ? null : new ElementMulticategoryFilter(targets);
+        // Temporary hide/isolate can change a view's targets without a model edit.
+        using var pool = categories == null ? null : Candidates().WhereElementIsNotElementType().WherePasses(categories);
+        var viewTargets = viewId == null ? null : pool?.ToElementIds().Select(id => id.Value).Order().ToArray();
+        int targetCount = viewTargets?.Length ?? pool?.GetElementCount() ?? 0;
+        using var worksets = target.IsWorkshared ? new FilteredWorksetCollector(target) : null;
+        var closed = worksets?.OfKind(WorksetKind.UserWorkset).ToWorksets().Where(w => !w.IsOpen)
+            .Select(w => new { id = w.Id.IntegerValue, name = w.Name }).OrderBy(w => w.id).ToArray() ?? [];
+        string scan = IntersectionScan(session, revision, ids, args, viewId, link, target, placement,
+            viewTargets, closed.Select(w => w.id));
+        int nearbyPairs = 0, sourcesWithNearby = 0;
+        string format = Text(args, "format") ?? "full";
+        var rows = new List<object>();
+        var pairs = format == "pairs" ? new List<long[]>() : null;
+        var categoryCounts = new Dictionary<string, int>();
+        var small = new List<object>();
+        int smallCount = 0;
+        void Check(ElementId id)
+        {
+            token.ThrowIfCancellationRequested();
+            var source = doc.GetElement(id) ?? throw new ArgumentException($"Missing element {id.Value}.");
+            void Skip(string reason, bool supported = false)
+            {
+                skipped++;
+                if (!supported) invalidSources++;
+                rows.Add(new { element_id = id.Value, supported, @checked = false, reason });
+            }
+            if (!ElementIntersectsFilter.IsCategorySupported(source) || !ElementIntersectsFilter.IsElementSupported(source))
+            {
+                Skip("Unsupported Revit interference source.");
+                return;
+            }
+            if (categories == null)
+            {
+                Skip("No supported target instances in scope.", supported: true);
+                return;
+            }
+            IntersectionHit[] items;
+            string? gap = null;
+            if (toLink == null)
+            {
+                using var collector = Candidates();
+                using var filter = new ElementIntersectsElementFilter(source);
+                items = collector.WhereElementIsNotElementType().WherePasses(categories)
+                    .WherePasses(filter).Where(x => x.Id != id).Take(max + 1).Select(e => new IntersectionHit(e)).ToArray();
+            }
+            else
+            {
+                (items, gap, int nearby) = LinkedIntersections(source, target, toLink, categories, max, token);
+                nearbyPairs += nearby;
+                if (nearby > 0) sourcesWithNearby++;
+                if (gap != null) skipped++;
+            }
+            if (items.Length > 0) sourcesWithHits++;
+            reportedHits += Math.Min(max, items.Length);
+            truncated |= items.Length > max;
+            foreach (var hit in items.Take(max))
+            {
+                var item = hit.Target;
+                string category = item.Category?.Name ?? "Unknown";
+                categoryCounts[category] = categoryCounts.GetValueOrDefault(category) + 1;
+                pairs?.Add([id.Value, item.Id.Value]);
+                if (hit.VolumeMm3 < 1000)
+                {
+                    smallCount++;
+                    if (small.Count < 10)
+                        small.Add(new { source_element_id = id.Value, linked_element_id = item.Id.Value,
+                            source_part_id = hit.SourcePartId, first_overlap_mm3 = hit.VolumeMm3 });
+                }
+            }
+            if (pairs != null)
+            {
+                if (gap != null || items.Length > max)
+                    rows.Add(new { element_id = id.Value, @checked = gap == null, reason = gap, truncated = items.Length > max });
+                return;
+            }
+            if (format == "hits" && items.Length == 0 && gap == null) return;
+            object Hit(IntersectionHit hit)
+            {
+                var e = hit.Target;
+                return link == null ? Identity(e) : new
+                {
+                    link_instance_id = link.Id.Value, linked_element_id = e.Id.Value, revit_class = e.GetType().Name,
+                    category = e.Category?.Name, name = e.Name, linked_type_id = IdValue(e.GetTypeId()),
+                    source_part_id = hit.SourcePartId, first_overlap_mm3 = hit.VolumeMm3
+                };
+            }
+            var hits = items.Take(max).Select(Hit).ToArray();
+            if (gap != null)
+                rows.Add(new { element_id = id.Value, supported = true, @checked = false, reason = gap, hits, truncated = items.Length > max });
+            else rows.Add(new { element_id = id.Value, supported = true, hits, truncated = items.Length > max });
+        }
+
+        int offset = Number(args, "offset", 0), limit = Number(args, "limit", 50);
+        int requested = Math.Clamp(ids.Length - offset, 0, limit), count = 0;
+        // Yield between sources so a page of complex families does not occupy
+        // Revit for the duration of the entire job. Never skip a source.
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        while (count < requested && (count == 0 || elapsed.ElapsedMilliseconds < 4000))
+        {
+            Check(ids[offset + count]);
+            count++;
+        }
+        var page = pairs == null ? PageRows("elements", rows, ids.Length, offset, limit, count)
+            : PageRows("pairs", pairs, ids.Length, offset, limit, count);
+        if (count < requested) page["page_time_limited"] = true;
+        page["scope"] = link == null ? "host" : "link";
+        page["scan_id"] = scan;
+        page["model_revision"] = revision;
+        page["page_inconclusive"] = skipped;
+        page["outside_page"] = ids.Length - count;
+        page["hits_by_category"] = categoryCounts;
+        page["target_count"] = targetCount;
+        if (link == null)
+        {
+            page["method"] = "revit_interference";
+            ReportUnscannedLinks(doc, page);
+        }
+        else
+        {
+            page["link_instance_id"] = link.Id.Value;
+            page["link_name"] = link.Name;
+            page["method"] = "fine_solid_overlap";
+            page["nearby_pairs"] = nearbyPairs;
+            page["sources_with_nearby_targets"] = sourcesWithNearby;
+            if (smallCount > 0)
+            {
+                page["small_first_overlap_count"] = smallCount;
+                page["small_first_overlap_samples"] = small;
+            }
+        }
+        if (viewId != null) page["view_id"] = viewId.Value;
+        page["unsupported"] = invalidSources;
+        page["sources_with_hits"] = sourcesWithHits;
+        page["reported_hits"] = reportedHits;
+        page["hits_truncated"] = truncated;
+        var notes = new List<string>();
+        if (closed.Length > 0)
+        {
+            page["closed_target_workset_count"] = closed.Length;
+            page["closed_target_worksets"] = closed.Take(10);
+            notes.Add("Some target worksets are closed. Revit can still return hits there. Check with those worksets open before ruling out other hits.");
+        }
+        if (empty.Count > 0) page["empty_categories"] = empty;
+        if (unsupported.Count > 0)
+        {
+            page["unsupported_categories"] = unsupported;
+            notes.Add("Revit cannot check some target categories. See unsupported_categories.");
+        }
+        if (targets.Count == 0) notes.Add("No supported target instances in scope. Check the selected model, view and categories.");
+        if (truncated) notes.Add("Some sources have more hits than max_hits. Increase it or narrow the categories.");
+        if (ids.Length == 0) notes.Add("No source elements. Check the selection or stored set.");
+        page["page_complete"] = (int)page["count"]! > 0 && skipped == 0 && notes.Count == 0;
+        Coverage(page, ids.Length, skipped, notes);
+        if (format != "full")
+        {
+            page["format"] = format;
+            page["source_count"] = count;
+            page["count"] = pairs?.Count ?? rows.Count;
+        }
+        if (pairs != null)
+        {
+            page["columns"] = new[] { "source_element_id", link == null ? "target_element_id" : "linked_element_id" };
+            page["source_issues"] = rows;
+        }
+        string scope = link != null
+            ? "Host sources include attached parts, insulation and lining. Fine solids in this link only. Keep link_instance_id. Check separate target parts by category."
+            : "Host Revit interference rules can skip joined geometry, separate parts and fine detail.";
+        if (link != null && nearbyPairs == 0 && targetCount > 0 && count > skipped)
+            scope += " No linked target bounds came near the checked sources on this page. Check link placement and categories.";
+        if (page.ContainsKey("loaded_links_not_scanned") || page.ContainsKey("unloaded_links_not_scanned"))
+            scope += " Check each loaded link separately with link_instance_id instead of view_id.";
+        if (viewId == null) scope += " Includes all phases and design options.";
+        if (link != null && (smallCount > 0 || format != "pairs" && reportedHits > 0))
+            scope += " first_overlap_mm3 measures the first overlapping solid pair only. Review samples below 1,000 mm³.";
+        page["coverage_note"] = string.Join(" ", notes.Append(scope));
+        return page;
     }
 }

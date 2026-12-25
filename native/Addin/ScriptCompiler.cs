@@ -37,6 +37,11 @@ internal sealed class ScriptCompiler
             using System.Linq;
             using System.Threading;
             using Autodesk.Revit.DB;
+            using Autodesk.Revit.DB.Architecture;
+            using Autodesk.Revit.DB.Electrical;
+            using Autodesk.Revit.DB.Mechanical;
+            using Autodesk.Revit.DB.Plumbing;
+            using Autodesk.Revit.DB.Structure;
             using Autodesk.Revit.UI;
 
             public static class RevitMcpScript
@@ -50,16 +55,35 @@ internal sealed class ScriptCompiler
                 }
             }
             """;
-        var tree = CSharpSyntaxTree.ParseText(source, cancellationToken: cancellation);
+        var tree = CSharpSyntaxTree.ParseText(source, encoding: System.Text.Encoding.UTF8, cancellationToken: cancellation);
         var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary,
-            optimizationLevel: OptimizationLevel.Release, concurrentBuild: false);
+            optimizationLevel: OptimizationLevel.Debug, concurrentBuild: false); // Release reports wrong lines.
         var compilation = CSharpCompilation.Create("RevitMcpScript", [tree], references, options);
         using var output = new MemoryStream();
-        var result = compilation.Emit(output, cancellationToken: cancellation);
+        // Line numbers for a script that throws. Each retry can need another review.
+        var result = compilation.Emit(output, options: new(debugInformationFormat: Microsoft.CodeAnalysis.Emit.DebugInformationFormat.Embedded),
+            cancellationToken: cancellation);
         if (!result.Success)
         {
             var errors = result.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error).Take(8);
             throw new ArgumentException("C# compilation failed. Nothing ran.\n" + string.Join("\n", errors));
+        }
+        // Catch common interactive mistakes before approval. This is a usability
+        // check on direct API calls, not isolation of arbitrary C#.
+        var model = compilation.GetSemanticModel(tree);
+        foreach (var call in tree.GetRoot(cancellation).DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.InvocationExpressionSyntax>())
+        {
+            if (model.GetSymbolInfo(call, cancellation).Symbol is not IMethodSymbol method) continue;
+            var reason = (method.ContainingType?.ToDisplayString(), method.Name) switch
+            {
+                ("Autodesk.Revit.UI.TaskDialog", "Show") => "Return the message as JSON instead of showing a dialog.",
+                ("Autodesk.Revit.UI.Selection.Selection", "PickObject" or "PickObjects" or "PickPoint" or "PickBox" or "PickElementsByRectangle")
+                    => "Use element IDs or uidoc.Selection.GetElementIds() instead of waiting for a pick.",
+                _ => null
+            };
+            if (reason == null) continue;
+            var at = call.GetLocation().GetMappedLineSpan().StartLinePosition;
+            throw new ArgumentException($"request.cs({at.Line + 1},{at.Character + 1}): {reason} Nothing ran.");
         }
         return output.ToArray();
     }
@@ -106,7 +130,14 @@ internal sealed class ScriptContext() : AssemblyLoadContext(isCollectible: true)
             var entry = LoadFromStream(input).GetType("RevitMcpScript", throwOnError: true)!.GetMethod("Run")!;
             var run = entry.CreateDelegate<Func<UIApplication, UIDocument, Document, View, CancellationToken, object?>>();
             cancellation.ThrowIfCancellationRequested();
-            var value = run(app, ui, doc, view, cancellation);
+            object? value;
+            try { value = run(app, ui, doc, view, cancellation); }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                int line = new System.Diagnostics.StackTrace(e, true).GetFrames()
+                    .FirstOrDefault(f => f.GetFileName() == "request.cs")?.GetFileLineNumber() ?? 0;
+                throw new InvalidOperationException($"{e.GetType().Name}{(line > 0 ? $" at request.cs line {line}" : "")}. {e.Message}", e);
+            }
             cancellation.ThrowIfCancellationRequested();
             if (value is Task)
                 throw new ArgumentException("Return a JSON value. Asynchronous work cannot run in a Revit transaction.");
@@ -120,7 +151,7 @@ internal sealed class ScriptContext() : AssemblyLoadContext(isCollectible: true)
                 JsonSerializer.Serialize(output, value, options);
                 return JsonSerializer.Deserialize<JsonElement>(buffer.AsSpan(0, (int)output.Position));
             }
-            catch (Exception e) when (e is JsonException or NotSupportedException or ArgumentException)
+            catch (Exception e) when (e is not OperationCanceledException) // A Revit property can throw anything when read.
             {
                 throw new ArgumentException("Return simple JSON under 64 KiB. Use IDs and values instead of Revit objects.", e);
             }

@@ -273,7 +273,7 @@ internal static partial class ModelTools
             };
         }
         // Workset.Create produces a WorksetId rather than ElementIds, so DocumentChanged reports 0 element edits.
-        return new(Read, ForceChanged: true);
+        return new(Read, ForceChanged: true, Unrecorded: true);
     }
 
     private static BimResult SetElementWorksetEdit(UIDocument ui, BimSession session, JsonElement args, CancellationToken token)

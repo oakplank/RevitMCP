@@ -23,7 +23,7 @@ internal static partial class BimCatalog
             worksetDetails);
 
         yield return Op(topic, "create_workset",
-            "Creates a new user workset in a workshared project.",
+            "Create a user workset in a workshared project. Revit can assign a different workset_id on commit.",
             new() { ["name"] = Str(128) }, ["name"], BimAction.Preview);
 
         var elementWorkset = Targets();
@@ -44,8 +44,8 @@ internal static partial class BimCatalog
             });
 
         var elementPhase = Targets();
-        elementPhase.Add("created_phase_id", Id);
-        elementPhase.Add("demolished_phase_id", Id);
+        elementPhase.Add("created_phase_id", NonnegativeId);
+        elementPhase.Add("demolished_phase_id", NonnegativeId);
         elementPhase.Add("clear_demolished", Flag);
         yield return Op(topic, "set_element_phase",
             "Updates Phase Created and/or Phase Demolished on target elements (use clear_demolished=true to set Phase Demolished to None). Verifies readback.",
@@ -74,7 +74,7 @@ internal static partial class BimCatalog
             ["include_unused_families"] = Flag
         };
         yield return Op(topic, "audit_model_health",
-            "Fast deterministic BIM health audit reporting grouped warnings by severity, unplaced/not-enclosed/redundant rooms, imported vs linked CAD instances, in-place families, unplaced views, unused loaded families/types, link health, duplicate marks in key categories, and worksharing/central summary.",
+            "Fast deterministic BIM health audit reporting grouped warnings by severity, unplaced and unenclosed rooms, imported vs linked CAD instances, in-place families, unplaced views, unused loaded families/types, link health, duplicate marks and room numbers (doors, windows and rooms by default), and worksharing/central summary.",
             audit);
     }
 }

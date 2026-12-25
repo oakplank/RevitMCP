@@ -10,12 +10,12 @@ internal static partial class BimCatalog
     private static IEnumerable<BimOperation> SheetTools()
     {
         const string topic = "bim_sheets";
-        const string units = " Paper coordinates in mm from the sheet's lower left. Default margins follow long border lines in a sheet image. To override use margins_mm=[left,bottom,right,top]. gap_mm defaults to 8.";
+        const string units = " Paper coordinates in mm from the lower left at paper_origin_ft. Check paper_source and content_outside_paper. outside_paper covers a placement and its measured label. Check the PDF for clipping. Default margins follow long border lines in a sheet image. To override use margins_mm=[left,bottom,right,top]. gap_mm defaults to 8.";
         yield return Op(topic, "list_title_blocks", "List loaded title block types and IDs for sheet creation.", Page());
         var layout = PaperSettings();
         layout.Add("sheet_id", Id);
         yield return Op(topic, "get_sheet_layout",
-            "Measure viewports, titles, schedule segments and title blocks. Pass placement_id to capture_revit_view.focus_ids, or use capture=compare with capture_view_id=sheet_id and capture_placement_id for edits. Report placement conflicts." + units,
+            "Read viewport title settings, scales and positions. A null label_mm means no label was measured. Measure schedule segments and title blocks. Check pinned, rotation and saved_position_id before moving. Pass placement_id to capture_revit_view.focus_ids, or use capture=compare with capture_view_id=sheet_id and capture_placement_id for edits. Report placement conflicts." + units,
             layout, ["sheet_id"]);
 
         var sheet = new Dictionary<string, object>
@@ -24,11 +24,11 @@ internal static partial class BimCatalog
         };
         yield return Op(topic, "create_sheet", "Create a native sheet. Use a loaded titleblock_id or exact type name. Omit for an unframed sheet.",
             new(sheet), ["sheet_name", "sheet_number"], BimAction.Preview);
-        yield return Op(topic, "update_sheet", "Set the sheet number or name of one existing sheet.",
+        yield return Op(topic, "update_sheet", "Rename or renumber an existing sheet.",
             new() { ["sheet_id"] = Id, ["sheet_number"] = Str(), ["sheet_name"] = Str() }, ["sheet_id"], BimAction.Preview);
         var item = ViewFields(new()
         {
-            ["center_mm"] = Many(Num(), 2, 2), ["segment_index"] = Int(0, 1000)
+            ["center_mm"] = Many(Num(), 2, 2), ["segment_index"] = Int(0, 1000), ["detach_saved_position_id"] = Id
         });
         var place = PaperSettings();
         foreach (var field in sheet.Concat(item)) place.Add(field.Key, field.Value);
@@ -38,12 +38,13 @@ internal static partial class BimCatalog
         item.Add("placement_id", Id);
         place.Add("placements", Many(Obj(item), 30));
         yield return Op(topic, "place_view_on_sheet",
-            "Place a view or schedule by view_id or exact view_name on a target_sheet_id or target_sheet_name. To create a new sheet, omit the target and supply titleblock_id or titleblock_name. Supply center_mm for the drawing (excluding its title) or let RevitMCP arrange it in a balanced grid or shelf rows. For a batch use placements instead. Each item takes view_id, view_name or an existing placement_id to move. Set arrange=reflow to re-balance all unpinned placements on the target sheet together with any new items (or reflow an existing sheet with no new items). Honours measured titles. Fails on collision or overflow. Check capture=target." + units,
+            "Place a view or schedule by view_id or exact view_name on a target_sheet_id or target_sheet_name. To create a new sheet, omit the target and supply titleblock_id or titleblock_name. Supply center_mm for the drawing (excluding its title) or let RevitMCP arrange it in a balanced grid or shelf rows. A Saved Position stays fixed. Omit center_mm to keep it. Only to release this view, pass its exact saved_position_id from get_view_settings or get_sheet_layout as detach_saved_position_id (Revit 2027). For a split schedule set segment_index, starting at 0. For a batch use placements. Each item takes view_id, view_name or an existing placement_id to move. Set arrange=reflow to arrange movable placements (excluding pinned items and Saved Positions) on the target sheet together with any new items (or reflow an existing sheet with no new items). In a workflow, result_id is the sheet ID. Read placements for each placement_id. Checks measured titles, collisions and overflow. Check capture=target." + units,
             place, action: BimAction.Preview);
         var move = PaperSettings();
         move.Add("placement_id", Id);
+        move.Add("detach_saved_position_id", Id);
         move.Add("center_mm", Many(Num(), 2, 2));
-        yield return Op(topic, "move_viewport", "Move an existing viewport or schedule by placement_id. Supply the new drawing center_mm, excluding its title." + units,
+        yield return Op(topic, "move_viewport", "Move an existing viewport or schedule by placement_id. Supply the new drawing center_mm, excluding its title. A Saved Position keeps a viewport fixed. Only to release that assignment, pass its exact saved_position_id from get_sheet_layout as detach_saved_position_id." + units,
             move, ["placement_id", "center_mm"], BimAction.Preview);
     }
 }

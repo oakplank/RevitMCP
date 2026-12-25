@@ -279,7 +279,9 @@ internal static partial class ModelTools
 
         FamilyInstance? connectorInstance = null;
         if (target != null && sampleInstances.TryGetValue(target.Id.Value, out var preferred)) connectorInstance = preferred;
-        if (connectorInstance == null)
+        // A family can have placed instances of a different type. A type
+        // inspection must never report another type's connector layout.
+        if (connectorInstance == null && requested == null)
             foreach (var symbol in symbols)
                 if (sampleInstances.TryGetValue(symbol.Id.Value, out var instance))
                 {
@@ -287,21 +289,33 @@ internal static partial class ModelTools
                     break;
                 }
         var connectors = new List<object>();
-        if (connectorInstance?.MEPModel?.ConnectorManager is ConnectorManager manager)
+        bool truncatedConnectors = false;
+        using (var manager = connectorInstance?.MEPModel?.ConnectorManager)
+        using (var ports = manager?.Connectors)
+        if (ports != null)
         {
-            foreach (Connector connector in manager.Connectors)
+            foreach (Connector connector in ports)
             {
                 token.ThrowIfCancellationRequested();
-                if (connectors.Count >= 100) break;
+                if (connectors.Count >= 100) { truncatedConnectors = true; break; }
+                // Logical and main surface connectors have no physical origin.
+                // Leave unsupported properties unknown, not disconnected.
+                T? Optional<T>(Func<T> get)
+                {
+                    try { return get(); }
+                    catch (Exception ex) when (RecoverableReadError(ex)) { return default; }
+                }
+                var kind = connector.ConnectorType;
+                bool physical = PhysicalPort(kind);
                 connectors.Add(new
                 {
                     id = connector.Id,
                     domain = connector.Domain.ToString(),
-                    shape = connector.Shape.ToString(),
-                    connector_type = connector.ConnectorType.ToString(),
-                    origin_ft = Point(connector.Origin),
-                    is_connected = connector.IsConnected,
-                    description = connector.Description
+                    shape = physical ? Optional(() => connector.Shape.ToString()) : null,
+                    connector_type = kind.ToString(),
+                    origin_ft = physical ? Optional(() => Point(connector.Origin)) : null,
+                    is_connected = physical ? Optional<bool?>(() => connector.IsConnected) : null,
+                    description = Optional(() => connector.Description)
                 });
             }
         }
@@ -336,7 +350,10 @@ internal static partial class ModelTools
             target_type_id = target?.Id.Value,
             types,
             geometry,
-            mep_connectors = connectors,
+            mep_connectors = connectorInstance == null ? null : connectors,
+            connector_sample_type_id = connectorInstance?.GetTypeId().Value,
+            connector_note = connectorInstance == null ? "No placed instance of the requested type or family. Connector layout is unknown." : null,
+            mep_connectors_truncated = truncatedConnectors,
             connector_instance_id = connectorInstance?.Id.Value,
             tag_usage = tagUsage?.ToPayload(),
             tag_layout = tagLayout
@@ -893,16 +910,6 @@ internal static partial class ModelTools
         _ => throw new ArgumentException($"Unknown parameter group '{group}'.")
     };
 
-    private static Category FamilyParameterCategory(Document doc, string name)
-    {
-        var category = name.StartsWith("OST_", StringComparison.OrdinalIgnoreCase) &&
-            Enum.TryParse<BuiltInCategory>(name, true, out var key)
-            ? Category.GetCategory(doc, key)
-            : doc.Settings.Categories.Cast<Category>()
-                .FirstOrDefault(c => c.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-        return category ?? throw new ArgumentException($"Unknown category '{name}'. Use an exact local name or OST_ key.");
-    }
-
     private static object ListProjectParameters(Document doc, JsonElement args)
     {
         string? search = Text(args, "name_contains");
@@ -971,21 +978,15 @@ internal static partial class ModelTools
 
     private sealed record PreparedProjectParameter(
         string TargetFile, string StagingFile, string GroupName, string Name,
-        ForgeTypeId DataSpec, Guid DefinitionGuid, bool CreatedDefinition, bool UserModifiable);
+        ForgeTypeId DataSpec, Guid DefinitionGuid, bool CreatedDefinition, bool CreatesFile, bool UserModifiable);
 
     private static (ExternalDefinition Definition, bool Created) EnsureSharedDefinition(
         Autodesk.Revit.ApplicationServices.Application application, string sharedFile, string groupName,
-        string name, ForgeTypeId dataSpec, bool userModifiable, Guid? fixedGuid, bool createTargetIfMissing)
+        string name, ForgeTypeId dataSpec, bool userModifiable, Guid? fixedGuid)
     {
         string priorSharedFile = application.SharedParametersFilename ?? "";
         if (!File.Exists(sharedFile))
-        {
-            if (!createTargetIfMissing)
-                throw new InvalidOperationException($"Shared parameter file '{sharedFile}' was not found.");
-            var directory = Path.GetDirectoryName(sharedFile);
-            if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
-            using (File.Create(sharedFile)) { }
-        }
+            throw new InvalidOperationException($"Shared parameter file '{sharedFile}' was not found.");
         try
         {
             if (!string.Equals(application.SharedParametersFilename, sharedFile, StringComparison.OrdinalIgnoreCase))
@@ -998,18 +999,29 @@ internal static partial class ModelTools
             if (group == null)
                 foreach (DefinitionGroup candidate in file.Groups)
                     if (candidate.Name.Equals(groupName, StringComparison.OrdinalIgnoreCase)) { group = candidate; break; }
-            group ??= file.Groups.Create(groupName);
-            foreach (Definition candidate in group.Definitions)
+            // A name is unique within its group only. A second GUID would
+            // leave tags and schedules bound to the original definition.
+            ExternalDefinition? elsewhere = null;
+            foreach (DefinitionGroup owner in file.Groups)
+            foreach (Definition candidate in owner.Definitions)
             {
                 if (!candidate.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) continue;
                 if (candidate is not ExternalDefinition external)
-                    throw new InvalidOperationException($"Definition '{name}' in group '{group.Name}' is not an external shared parameter definition.");
+                    throw new InvalidOperationException($"Definition '{name}' in group '{owner.Name}' is not an external shared parameter definition.");
+                if (owner.Name != group?.Name)
+                {
+                    elsewhere ??= external;
+                    continue;
+                }
                 if (candidate.GetDataType() != dataSpec)
                     throw new ArgumentException($"Shared parameter '{name}' already exists with data type {candidate.GetDataType().TypeId}, not {dataSpec.TypeId}.");
                 if (fixedGuid.HasValue && external.GUID != fixedGuid.Value)
                     throw new InvalidOperationException($"Shared parameter '{name}' in '{sharedFile}' now has a different GUID ({external.GUID}) than previewed ({fixedGuid.Value}). Preview again.");
                 return (external, false);
             }
+            if (elsewhere != null)
+                throw new ArgumentException($"Shared parameter '{name}' already exists in group '{elsewhere.OwnerGroup.Name}' with GUID {elsewhere.GUID}. Check the definition and use that group_name.");
+            group ??= file.Groups.Create(groupName);
             var options = new ExternalDefinitionCreationOptions(name, dataSpec)
             {
                 UserModifiable = userModifiable,
@@ -1065,15 +1077,33 @@ internal static partial class ModelTools
         try
         {
             bool targetExisted = File.Exists(targetFile);
-            if (targetExisted) File.Copy(targetFile, stagingFile, overwrite: true);
-            else using (File.Create(stagingFile)) { }
+            bool readOnly = false;
+            if (targetExisted)
+            {
+                File.Copy(targetFile, stagingFile, overwrite: false);
+                // The working copy can be changed while checking the request.
+                // A read-only office file can still supply an existing GUID.
+                readOnly = new FileInfo(stagingFile).IsReadOnly;
+                if (readOnly) new FileInfo(stagingFile).IsReadOnly = false;
+            }
+            else
+            {
+                if (string.IsNullOrWhiteSpace(requestedFile) && !string.IsNullOrWhiteSpace(priorSharedFile))
+                    throw new InvalidOperationException($"Revit's shared parameter file '{targetFile}' is missing or inaccessible. Restore it or specify shared_parameters_file.");
+                using (File.Create(stagingFile)) { }
+            }
 
+            // Opening the staged copy in Revit may add a definition. Retain the
+            // digest from before that change, including for a reused definition.
+            string? originalHash = targetExisted ? PreparedBimEdit.ComputeSha256(stagingFile) : null;
             var (definition, createdDefinition) = EnsureSharedDefinition(
                 application, stagingFile, groupName, name, dataSpec, userModifiable,
-                fixedGuid: null, createTargetIfMissing: false);
+                fixedGuid: null);
+            if (readOnly && createdDefinition)
+                throw new InvalidOperationException($"Shared parameter file '{targetFile}' is read-only. Use an existing definition or a writable file.");
             var state = new PreparedProjectParameter(
                 targetFile, stagingFile, groupName, name, dataSpec,
-                definition.GUID, createdDefinition, definition.UserModifiable);
+                definition.GUID, createdDefinition, !targetExisted, definition.UserModifiable);
             string sha256 = PreparedBimEdit.ComputeSha256(stagingFile);
             return new PreparedBimEdit
             {
@@ -1086,15 +1116,24 @@ internal static partial class ModelTools
                     parameter_name = name,
                     shared_guid = state.DefinitionGuid.ToString(),
                     shared_parameters_file = targetFile,
-                    will_write_shared_parameter_file = createdDefinition || !targetExisted
+                    creates_shared_parameter_file = state.CreatesFile,
+                    will_write_shared_parameter_file = createdDefinition || state.CreatesFile
                 },
                 BeforeCommitAssimilate = () =>
                 {
-                    if (!state.CreatedDefinition && File.Exists(state.TargetFile)) return;
-                    EnsureSharedDefinition(
-                        application, state.TargetFile, state.GroupName, state.Name,
-                        state.DataSpec, state.UserModifiable, fixedGuid: state.DefinitionGuid,
-                        createTargetIfMissing: true);
+                    // The document revision says nothing about this external file.
+                    // Do not bind an old GUID or recreate a file moved since review.
+                    if (File.Exists(state.TargetFile) != targetExisted ||
+                        targetExisted && PreparedBimEdit.ComputeSha256(state.TargetFile) != originalHash)
+                        throw new InvalidOperationException("Shared parameter file changed since preview. Inspect the file and preview again.");
+                    if (!targetExisted)
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(state.TargetFile)!);
+                        File.Copy(state.StagingFile, state.TargetFile, overwrite: false);
+                    }
+                    else if (state.CreatedDefinition)
+                        EnsureSharedDefinition(application, state.TargetFile, state.GroupName, state.Name,
+                            state.DataSpec, state.UserModifiable, fixedGuid: state.DefinitionGuid);
                 }
             };
         }
@@ -1120,7 +1159,7 @@ internal static partial class ModelTools
         var categories = new List<Category>();
         foreach (var categoryName in Names(args, "category_names"))
         {
-            var category = FamilyParameterCategory(doc, categoryName);
+            var category = RequireCategory(doc, categoryName);
             if (!category.AllowsBoundParameters)
                 throw new ArgumentException($"Category '{category.Name}' does not allow bound project parameters.");
             if (categories.All(c => c.Id != category.Id)) categories.Add(category);
@@ -1138,7 +1177,7 @@ internal static partial class ModelTools
 
         var (definition, _) = EnsureSharedDefinition(
             application, state.StagingFile, groupName, name, dataSpec, definitionUserModifiable,
-            fixedGuid: definitionGuid, createTargetIfMissing: false);
+            fixedGuid: definitionGuid);
         if (!doc.ParameterBindings.Insert(definition, binding, groupId))
             throw new InvalidOperationException(
                 $"Revit refused to bind project parameter '{name}'. It may already be bound in this project or the definition is invalid.");
@@ -1217,7 +1256,8 @@ internal static partial class ModelTools
                 }).ToArray(),
                 user_modifiable = definitionUserModifiable,
                 varies_across_groups = variesAcrossGroups && binding is InstanceBinding,
-                created_definition = createdDefinition
+                created_definition = createdDefinition,
+                creates_shared_parameter_file = state.CreatesFile
             };
         }
         var shared = SharedParameterElement.Lookup(doc, definitionGuid);

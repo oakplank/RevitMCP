@@ -11,7 +11,7 @@ internal static partial class ModelTools
     {
         var ui = app.ActiveUIDocument;
         var doc = ui?.Document;
-        var selected = ui?.Selection.GetElementIds().Select(id => id.Value).Order().ToArray() ?? [];
+        var selected = ui == null ? [] : WorkingView.Selection(ui);
         bool editable = doc is { IsReadOnly: false, IsModifiable: false, IsLinked: false };
         string probe = "not_requested";
         if (Flag(args, "check_write_context"))
@@ -32,7 +32,9 @@ internal static partial class ModelTools
             {
                 document_id = DocumentId(d), name = d.Title, is_family = d.IsFamilyDocument, is_active = d.Equals(doc)
             }).ToArray(),
-            selection_count = selected.Length, selection = selected.Take(Number(args, "selection_limit", 20)).ToArray(),
+            selection_count = selected.Length,
+            selection = selected.Where(p => p.Detail == null).Select(p => p.Host).Take(Number(args, "selection_limit", 20)).ToArray(),
+            linked_or_partial_count = selected.Count(p => p.Detail != null),
             editable, write_probe = probe, workshared = doc?.IsWorkshared,
             warning_count = doc?.GetWarnings().Count
         };

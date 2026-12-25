@@ -25,7 +25,7 @@ internal static partial class BimCatalog
         duplicate.Add("new_type_name", Str());
         duplicate.Add("apply_to_elements", Flag);
         yield return Op(topic, "duplicate_element_type",
-            "Duplicate a loaded type. With apply_to_elements=true, assign it only to the specified instances of the source type.",
+            "Duplicate an existing loaded type to create a new type. With apply_to_elements=true, assign it only to the specified instances of the source type.",
             duplicate, ["source_type_id", "new_type_name"], BimAction.Preview, args =>
             {
                 if (args.TryGetProperty("apply_to_elements", out var apply) && apply.GetBoolean()) CheckTargets(args);

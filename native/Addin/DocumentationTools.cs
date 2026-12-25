@@ -8,34 +8,85 @@ internal static partial class ModelTools
 {
     // ---------- Revisions ----------
 
-    private static object RevisionData(Revision revision, int sheetCount) => new
+    private static Dictionary<string, object?> RevisionData(Revision revision, string? number) => new()
     {
-        id = revision.Id.Value,
-        sequence_number = revision.SequenceNumber,
-        revision_number = revision.RevisionNumber,
-        date = revision.RevisionDate,
-        description = revision.Description,
-        issued = revision.Issued,
-        issued_to = revision.IssuedTo,
-        issued_by = revision.IssuedBy,
-        visibility = revision.Visibility.ToString(),
-        sheet_count = sheetCount
+        ["id"] = revision.Id.Value,
+        ["sequence_number"] = revision.SequenceNumber,
+        ["revision_number"] = number,
+        ["date"] = revision.RevisionDate,
+        ["description"] = revision.Description,
+        ["issued"] = revision.Issued,
+        ["issued_to"] = revision.IssuedTo,
+        ["issued_by"] = revision.IssuedBy,
+        ["visibility"] = revision.Visibility.ToString()
     };
+
+    // RevisionNumber throws in projects that number each sheet independently.
+    private static string? ProjectRevisionNumber(Revision revision, RevisionNumbering mode) =>
+        mode == RevisionNumbering.PerProject ? revision.RevisionNumber : null;
 
     internal static object ListRevisions(Document doc, JsonElement args)
     {
+        var mode = RevisionSettings.GetRevisionSettings(doc).RevisionNumbering;
+        using var sheets = new FilteredElementCollector(doc);
+        var all = sheets.OfClass(typeof(ViewSheet)).Cast<ViewSheet>().Where(s => !s.IsTemplate && !s.IsPlaceholder);
+        ViewSheet? sheet = null;
+        if (args.TryGetProperty("sheet_id", out _))
+            sheet = Required<ViewSheet>(doc, args, "sheet_id");
+        else if (Text(args, "sheet_number") is { } number)
+        {
+            var found = all.Where(s => s.SheetNumber.Equals(number, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+            if (found.Length != 1)
+                throw new ArgumentException(found.Length == 0 ? $"No drawing sheet numbered '{number}'. Check list_sheets."
+                    : $"Several sheets have number '{number}'. Use list_sheets to check the collection and pass sheet_id.");
+            sheet = found[0];
+        }
+        if (sheet != null)
+        {
+            if (sheet.IsPlaceholder || sheet.IsTemplate)
+                throw new ArgumentException($"Sheet {sheet.Id.Value} cannot schedule revisions.");
+            var scheduled = sheet.GetAllRevisionIds().ToArray();
+            var included = sheet.GetAdditionalRevisionIds().ToHashSet();
+            var clouds = sheet.GetAllRevisionCloudIds().Select(doc.GetElement).OfType<RevisionCloud>().ToLookup(c => c.RevisionId);
+            var page = Page(args, "revisions", scheduled, id =>
+            {
+                var row = RevisionData((Revision)doc.GetElement(id), sheet.GetRevisionNumberOnSheet(id));
+                row["explicitly_included"] = included.Contains(id);
+                row["cloud_count"] = clouds[id].Count();
+                return row;
+            });
+            page["sheet_id"] = sheet.Id.Value;
+            page["sheet_number"] = sheet.SheetNumber;
+            page["sheet_name"] = sheet.Name;
+            AddSheetCollection(page, sheet);
+            using var tables = new FilteredElementCollector(doc);
+            int count = tables.OfClass(typeof(ScheduleSheetInstance)).OwnedByView(sheet.Id)
+                .Cast<ScheduleSheetInstance>().Count(i => i.IsTitleblockRevisionSchedule);
+            page["title_block_revision_schedule_count"] = count;
+            page["note"] = (count == 0 ? "No title block revision schedule found. " : "") +
+                "Visibility applies to clouds and tags. cloud_count includes clouds outside the paper. Check the PDF for printed rows and clouds.";
+            page["numbering"] = mode.ToString();
+            return page;
+        }
+
         using var collector = new FilteredElementCollector(doc);
         var revisions = collector.OfClass(typeof(Revision)).Cast<Revision>()
             .OrderBy(r => r.SequenceNumber).ThenBy(r => r.Id.Value).ToArray();
-        var sheetRevisions = new List<ElementId[]>();
-        using (var sheets = new FilteredElementCollector(doc))
+        var counts = new Dictionary<ElementId, int>();
+        foreach (var drawing in all)
+            foreach (var id in drawing.GetAllRevisionIds())
+                counts[id] = counts.GetValueOrDefault(id) + 1;
+        var result = Page(args, "revisions", revisions, r =>
         {
-            foreach (var sheet in sheets.OfClass(typeof(ViewSheet)).Cast<ViewSheet>()
-                .Where(s => !s.IsPlaceholder && !s.IsTemplate))
-                sheetRevisions.Add(sheet.GetAllRevisionIds().ToArray());
-        }
-        int SheetCount(Revision r) => sheetRevisions.Count(ids => ids.Any(id => id == r.Id));
-        return Page(args, "revisions", revisions, r => RevisionData(r, SheetCount(r)));
+            var row = RevisionData(r, ProjectRevisionNumber(r, mode));
+            row["sheet_count"] = counts.GetValueOrDefault(r.Id);
+            return row;
+        });
+        result["numbering"] = mode.ToString();
+        result["note"] = "sheet_count includes sheets without a title block revision schedule. Check the PDF for printed rows.";
+        if (mode == RevisionNumbering.PerSheet)
+            result["note"] = "Numbers depend on the sheet. Use sheet_id or sheet_number to read a sheet's revision schedule.";
+        return result;
     }
 
     internal static BimResult EditRevisions(Document doc, string op, JsonElement args)
@@ -68,12 +119,19 @@ internal static partial class ModelTools
                 issuedTo != null && saved.IssuedTo != issuedTo || issuedBy != null && saved.IssuedBy != issuedBy ||
                 visibility != null && saved.Visibility != visibility.Value)
                 throw new InvalidOperationException("Revit did not retain all revision fields.");
-            return new { status = "success", revision = RevisionData(saved, 0) };
+            var mode = RevisionSettings.GetRevisionSettings(doc).RevisionNumbering;
+            var row = RevisionData(saved, ProjectRevisionNumber(saved, mode));
+            row["sheet_count"] = 0;
+            return new { status = "success", numbering = mode.ToString(), revision = row };
         }
         return new(Read, ResultIds: [revision.Id]);
     }
 
-    private sealed record RevisionSheetChange(ViewSheet Sheet, ElementId[] Previous, ElementId[] Expected);
+    private sealed record RevisionSheetChange(ViewSheet Sheet, ElementId[] Previous, ElementId[] Expected,
+        Dictionary<long, string?> PreviousNumbers);
+
+    private static Dictionary<long, string?> SheetRevisionNumbers(ViewSheet sheet) =>
+        sheet.GetAllRevisionIds().ToDictionary(id => id.Value, id => (string?)sheet.GetRevisionNumberOnSheet(id));
 
     private static BimResult SetSheetRevisions(Document doc, JsonElement args)
     {
@@ -104,7 +162,7 @@ internal static partial class ModelTools
                 "add" => previous.Concat(wanted.Where(id => !previous.Any(p => p.Value == id.Value))).ToArray(),
                 _ => previous.Where(p => !wanted.Any(id => id.Value == p.Value)).ToArray()
             };
-            changes.Add(new(sheet, previous, expected));
+            changes.Add(new(sheet, previous, expected, SheetRevisionNumbers(sheet)));
             targets.Add(sheet);
         }
         foreach (var change in changes)
@@ -122,15 +180,31 @@ internal static partial class ModelTools
                 foreach (var id in actual)
                     if (doc.GetElement(id) is not Revision)
                         throw new InvalidOperationException("A revision disappeared during readback.");
+                // A cloud can keep a revision on the sheet after an explicit removal.
+                var numbers = SheetRevisionNumbers(change.Sheet);
+                var scheduled = numbers.Keys.ToArray();
+                var renumbered = scheduled.Where(id =>
+                    change.PreviousNumbers.TryGetValue(id, out string? old) && old != numbers[id]).ToArray();
+                var retained = mode switch
+                {
+                    "replace" => scheduled.Except(actualIds).ToArray(),
+                    "remove" => scheduled.Intersect(revisionIds).ToArray(),
+                    _ => Array.Empty<long>()
+                };
                 return new
                 {
                     sheet_id = change.Sheet.Id.Value, sheet_number = change.Sheet.SheetNumber,
-                    sheet_name = change.Sheet.Name,
+                    sheet_name = change.Sheet.Name, sheet_collection = SheetCollectionInfo(change.Sheet),
+                    previous_revision_numbers = change.PreviousNumbers, revision_numbers = numbers,
+                    renumbered_revision_ids = renumbered,
                     previous_revision_ids = change.Previous.Select(id => id.Value).Order().ToArray(),
-                    revision_ids = actualIds
+                    revision_ids = actualIds, scheduled_revision_ids = scheduled, retained_by_cloud_ids = retained
                 };
             }).ToArray();
-            return new { status = "success", mode, count = rows.Length, sheets = rows };
+            return new { status = "success", mode, count = rows.Length, sheets = rows,
+                numbering = RevisionSettings.GetRevisionSettings(doc).RevisionNumbering.ToString(),
+                renumbered_revision_count = rows.Sum(row => row.renumbered_revision_ids.Length),
+                retained_by_cloud_count = rows.Sum(row => row.retained_by_cloud_ids.Length) };
         }
         return new(Read, ViewId: targets.Count == 1 ? targets[0].Id : null, ResultIds: targets.Select(s => s.Id).ToArray());
     }
@@ -139,7 +213,7 @@ internal static partial class ModelTools
 
     private sealed record PlacementRef(long Id, string Kind, ViewSheet Sheet, ElementId ViewId, bool IsViewport);
 
-    private static PlacementRef PlacementAt(Document doc, long id)
+    private static PlacementRef PlacementAt(Document doc, long id, bool anchor = false)
     {
         var element = doc.GetElement(new ElementId(id)) ?? throw new ArgumentException($"Placement {id} was not found.");
         if (element is Viewport viewport)
@@ -148,7 +222,7 @@ internal static partial class ModelTools
                 throw new ArgumentException($"Viewport {id} is not on a sheet.");
             if (doc.GetElement(viewport.ViewId) is not View)
                 throw new InvalidOperationException($"Viewport {id} refers to a missing view.");
-            if (viewport.Pinned) throw new ArgumentException($"Placement {id} is pinned.");
+            if (viewport.Pinned && !anchor) throw new ArgumentException($"Placement {id} is pinned.");
             return new(id, "viewport", sheet, viewport.ViewId, true);
         }
         if (element is ScheduleSheetInstance schedule)
@@ -159,7 +233,7 @@ internal static partial class ModelTools
                 throw new ArgumentException($"Schedule placement {id} is not on a sheet.");
             if (doc.GetElement(schedule.ScheduleId) is not ViewSchedule)
                 throw new InvalidOperationException($"Schedule placement {id} refers to a missing schedule.");
-            if (schedule.Pinned) throw new ArgumentException($"Placement {id} is pinned.");
+            if (schedule.Pinned && !anchor) throw new ArgumentException($"Placement {id} is pinned.");
             return new(id, "schedule", sheet, schedule.ScheduleId, false);
         }
         throw new ArgumentException($"Element {id} is not a viewport or schedule placement.");
@@ -244,6 +318,8 @@ internal static partial class ModelTools
     {
         double dx = target.X - placement.Box.X;
         double dy = target.Y - placement.Box.Y;
+        if (Math.Abs(dx) < .01 && Math.Abs(dy) < .01) return;
+        CheckSheetMove(placement.Item);
         if (placement.Item is Viewport viewport)
             viewport.SetBoxCenter(viewport.GetBoxCenter() + new XYZ(dx / PaperMm, dy / PaperMm, 0));
         else if (placement.Item is ScheduleSheetInstance schedule)
@@ -261,7 +337,7 @@ internal static partial class ModelTools
         var targetIds = Ids(args, "placement_ids");
         if (targetIds.Length == 0) throw new ArgumentException("Supply at least one placement_id.");
         if (targetIds.Distinct().Count() != targetIds.Length) throw new ArgumentException("Choose distinct placement_ids.");
-        var anchorRef = PlacementAt(doc, anchorId);
+        var anchorRef = PlacementAt(doc, anchorId, anchor: true);
         if (anchorRef.Sheet.IsPlaceholder)
             throw new ArgumentException($"Sheet {anchorRef.Sheet.SheetNumber} is a placeholder and has no placements to align.");
         var targetRefs = targetIds.Where(id => id != anchorId).Select(id => PlacementAt(doc, id)).ToArray();
@@ -299,7 +375,10 @@ internal static partial class ModelTools
             }
             foreach (var (placement, desired) in moves) MoveSheetPlacement(placement, desired);
             doc.Regenerate();
-            return new(() => SheetLayout(sheet, args, verify, area), ViewId: sheet.Id, ResultIds: [sheet.Id]);
+            // Check the whole move now. At the end, check the requested alignment
+            // against its anchor so a second step may align the other axis.
+            foreach (var (placement, desired) in moves) CheckCenter(Measure(placement.Item, sheet), desired);
+            return new(() => SheetLayout(sheet, args, verify, area, (anchorId, axis)), ViewId: sheet.Id, ResultIds: [sheet.Id]);
         }
 
         if (args.TryGetProperty("axis", out _))
@@ -341,6 +420,9 @@ internal static partial class ModelTools
         doc.Regenerate();
         object Read()
         {
+            if (!anchorItem.Item.IsValidObject)
+                throw new InvalidOperationException($"Alignment anchor {anchorId} was removed.");
+            CheckCenter(Measure(anchorItem.Item, anchorRef.Sheet), anchorItem.Box);
             var sheets = groups.Values.Select(g => SheetLayout(g.Sheet, args, g.Verify, g.Area)).ToArray();
             return new
             {
@@ -431,6 +513,9 @@ internal static partial class ModelTools
             token.ThrowIfCancellationRequested();
             curves.Add(Line.CreateBound(points[i], points[(i + 1) % points.Count]));
         }
+        if (view is not ViewSheet && Flag(args, "allow_off_sheet"))
+            throw new ArgumentException("allow_off_sheet applies only to a revision cloud on a sheet.");
+        string? scopeBlock = null;
         var cloud = RevisionCloud.Create(doc, view, revision.Id, curves);
         if (cloud == null) throw new ArgumentException("Revit did not create a revision cloud for these points.");
         string? comments = Text(args, "comments");
@@ -452,20 +537,36 @@ internal static partial class ModelTools
             if (sketch == null || sketch.Count == 0)
                 throw new InvalidOperationException("Revision cloud has no sketch curves.");
             VerifyViewItems(view, new List<Element> { saved });
+            var mode = RevisionSettings.GetRevisionSettings(doc).RevisionNumbering;
+            bool? outside = null;
+            if (view is ViewSheet drawing)
+            {
+                var page = Paper(drawing, out bool measured);
+                using var box = saved.get_BoundingBox(drawing);
+                if (measured && box != null)
+                {
+                    outside = !page.Contains(new(box.Min.X * PaperMm, box.Min.Y * PaperMm,
+                        box.Max.X * PaperMm, box.Max.Y * PaperMm));
+                    if (outside.Value && !Flag(args, "allow_off_sheet"))
+                        scopeBlock = "This cloud extends outside the title block. It can add a revision without printing the cloud. " +
+                            "Check paper_origin_ft and dimensions in get_sheet_layout. To list a revision without drawing a cloud, use set_sheet_revisions.";
+                }
+            }
             return new
             {
-                view_id = view.Id.Value,
+                view_id = view.Id.Value, numbering = mode.ToString(), cloud_outside_paper = outside,
                 revision_cloud = new
                 {
                     id = saved.Id.Value, revision_id = saved.RevisionId.Value,
-                    revision_number = (doc.GetElement(saved.RevisionId) as Revision)?.RevisionNumber,
+                    revision_number = view is ViewSheet sheet && sheet.GetAllRevisionIds().Contains(revision.Id)
+                        ? sheet.GetRevisionNumberOnSheet(revision.Id) : ProjectRevisionNumber(revision, mode),
                     curve_count = sketch.Count,
                     comments = saved.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)?.AsString(),
                     mark = saved.get_Parameter(BuiltInParameter.ALL_MODEL_MARK)?.AsString()
                 }
             };
         }
-        return new(Read, ViewId: view.Id, ResultIds: [cloud.Id]);
+        return new(Read, ViewId: view.Id, ResultIds: [cloud.Id], CheckScope: () => scopeBlock);
     }
 
     private static BimResult CreateFilledRegion(UIDocument ui, JsonElement args, CancellationToken token)
@@ -555,7 +656,7 @@ internal static partial class ModelTools
                 var item = entry.Item;
                 if (item.GetTypeId() != type.Id)
                     throw new InvalidOperationException($"Detail component {item.Id.Value} has a different type.");
-                if (item.OwnerViewId != ElementId.InvalidElementId && item.OwnerViewId != view.Id)
+                if (item.OwnerViewId != ElementId.InvalidElementId && item.OwnerViewId != view.Id && item.OwnerViewId != view.GetPrimaryViewId())
                     throw new InvalidOperationException($"Detail component {item.Id.Value} belongs to another view.");
                 if (item.Location is not LocationPoint location)
                     throw new InvalidOperationException($"Detail component {item.Id.Value} has no location point.");
@@ -692,7 +793,9 @@ internal static partial class ModelTools
         var snapshot = new Dictionary<string, (long Length, DateTime Written)>(StringComparer.OrdinalIgnoreCase);
         foreach (var path in Directory.GetFiles(directory))
         {
-            if (!Path.GetExtension(path).Equals(extension, StringComparison.OrdinalIgnoreCase)) continue;
+            string suffix = Path.GetExtension(path).ToLowerInvariant();
+            if (suffix != extension && !(extension == ".dwg" && suffix is ".pcp" or ".ctb" or ".stb" or
+                    ".tif" or ".tiff" or ".jpg" or ".jpeg" or ".png" or ".bmp")) continue;
             var info = new FileInfo(path);
             snapshot[info.FullName] = (info.Length, info.LastWriteTimeUtc);
         }
@@ -738,7 +841,26 @@ internal static partial class ModelTools
         Directory.CreateDirectory(outputDirectory);
         string extension = pdf ? ".pdf" : ".dwg";
         var before = SnapshotExportFiles(outputDirectory, extension);
-        bool ok;
+        string? issue = null, combinedPath = null;
+        // Export is synchronous and writes outside Revit transactions. Once it
+        // starts, a late cancellation cannot tell us what reached the disk.
+        void RunExport(Func<bool> write)
+        {
+            token.ThrowIfCancellationRequested();
+            // Revit picks the file names for sheet sets and CAD references.
+            // Checking just the requested prefix can miss a shared image.
+            bool occupied = combinedPath == null ? before.Count != 0 : File.Exists(combinedPath);
+            if (occupied && !Flag(args, "allow_overwrite"))
+                throw new ArgumentException("Existing export files could be replaced. Choose a fresh output_directory or a new combined PDF name. Use allow_overwrite=true only if replacement is intended.");
+            try
+            {
+                if (!write()) issue = "Revit reported an incomplete export.";
+            }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                issue = $"Revit stopped the export. {e.Message}";
+            }
+        }
         if (pdf)
         {
             string? fileName = args.TryGetProperty("file_name", out _) ? Text(args, "file_name") : null;
@@ -770,15 +892,8 @@ internal static partial class ModelTools
                 : views.Max(v => SafeExportFileName($"{v.ViewType}-{v.Name}").Length + 16);
             if (outputDirectory.Length + 1 + maxPdfNameLen > 248)
                 throw new ArgumentException("The PDF export path would exceed Windows MAX_PATH (260 characters). Choose a shorter output_directory or file_name.");
-            token.ThrowIfCancellationRequested();
-            ok = doc.Export(outputDirectory, views.Select(v => v.Id).ToList(), options);
-            if (!ok) throw new InvalidOperationException("Revit reported that at least one view failed to export to PDF.");
-            if (combine)
-            {
-                var expected = Path.Combine(outputDirectory, baseName + ".pdf");
-                if (!File.Exists(expected) || new FileInfo(expected).Length == 0)
-                    throw new IOException($"Expected a nonempty PDF at '{expected}'.");
-            }
+            if (combine) combinedPath = Path.Combine(outputDirectory, baseName + ".pdf");
+            RunExport(() => doc.Export(outputDirectory, views.Select(v => v.Id).ToList(), options));
         }
         else
         {
@@ -803,30 +918,58 @@ internal static partial class ModelTools
             });
             if (outputDirectory.Length + 1 + maxDwgNameLen > 248)
                 throw new ArgumentException("The DWG export path would exceed Windows MAX_PATH (260 characters). Choose a shorter output_directory or shorter file_name_prefix.");
-            token.ThrowIfCancellationRequested();
-            ok = doc.Export(outputDirectory, prefix, views.Select(v => v.Id).ToList(), options);
-            if (!ok) throw new InvalidOperationException("Revit reported that at least one view failed to export to DWG.");
+            RunExport(() => doc.Export(outputDirectory, prefix, views.Select(v => v.Id).ToList(), options));
         }
-        token.ThrowIfCancellationRequested();
-        var after = SnapshotExportFiles(outputDirectory, extension);
+        Dictionary<string, (long Length, DateTime Written)> after;
+        try { after = SnapshotExportFiles(outputDirectory, extension); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw new IOException($"Export outcome unknown. Check '{outputDirectory}' before exporting again. {e.Message}", e);
+        }
         var exportedFiles = new List<object>();
+        var companions = new List<object>();
         long totalBytes = 0;
         foreach (var pair in after.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase))
         {
             if (before.TryGetValue(pair.Key, out var prior) && prior.Length == pair.Value.Length && prior.Written == pair.Value.Written)
                 continue;
+            var file = new { path = pair.Key, name = Path.GetFileName(pair.Key), bytes = pair.Value.Length };
             if (pair.Value.Length <= 0)
-                throw new IOException($"Exported file '{pair.Key}' is empty.");
-            exportedFiles.Add(new { path = pair.Key, name = Path.GetFileName(pair.Key), bytes = pair.Value.Length });
+                issue ??= $"Exported file '{pair.Key}' is empty.";
+            if (!Path.GetExtension(pair.Key).Equals(extension, StringComparison.OrdinalIgnoreCase) ||
+                combinedPath != null && !string.Equals(pair.Key, combinedPath, StringComparison.OrdinalIgnoreCase))
+            {
+                companions.Add(file);
+                continue;
+            }
+            exportedFiles.Add(file);
             totalBytes += pair.Value.Length;
         }
-        if (exportedFiles.Count == 0)
-            throw new IOException($"No new or updated {extension} files were found in '{outputDirectory}'.");
-        return new
+        if (exportedFiles.Count == 0) issue ??= combinedPath == null
+            ? $"No new or updated {extension} files were found." : $"Expected a new or updated PDF at '{combinedPath}'.";
+        else if (combinedPath == null && exportedFiles.Count < views.Count)
+            issue ??= $"Only {exportedFiles.Count} {extension} files changed for {views.Count} requested views.";
+        // Keep the outcome before potentially large arrays. The activity
+        // panel intentionally reads just the start of each response.
+        var report = new Dictionary<string, object> { ["status"] = issue == null ? "success" : "incomplete" };
+        if (issue != null)
         {
-            status = "success", format = pdf ? "pdf" : "dwg", view_ids = viewIds,
-            output_directory = outputDirectory, file_count = exportedFiles.Count,
-            total_bytes = totalBytes, files = exportedFiles.ToArray()
-        };
+            report["is_error"] = true;
+            report["reason"] = "export_incomplete";
+            report["error"] = $"{issue} Check '{outputDirectory}' before exporting again.";
+        }
+        if (token.IsCancellationRequested) report["cancel_requested"] = true;
+        report["format"] = pdf ? "pdf" : "dwg";
+        report["output_directory"] = outputDirectory;
+        report["file_count"] = exportedFiles.Count;
+        report["total_bytes"] = totalBytes;
+        report["view_ids"] = viewIds;
+        report["files"] = exportedFiles;
+        if (companions.Count != 0)
+        {
+            report["companion_count"] = companions.Count;
+            report["companion_files"] = companions;
+        }
+        return report;
     }
 }

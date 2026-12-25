@@ -92,7 +92,7 @@ internal static partial class BimCatalog
             "Delete one schedule after reviewing all dependent placements. If dependent IDs are reported, include the exact expected_dependent_ids in a new preview.",
             DeleteFields(new() { ["schedule_id"] = Id }), ["schedule_id"], BimAction.Preview);
         yield return Op(topic, "split_schedule",
-            "Split a schedule into equal segments (segment_count), explicit paper body heights in mm for the first N-1 segments (segment_heights_mm), or merge all segments back into one (merge_all=true). Place individual segments with place_view_on_sheet and segment_index (0..N-1).",
+            "Split a schedule into equal segments (segment_count), explicit paper body heights in mm for the first N-1 segments (segment_heights_mm), or merge all segments back into one (merge_all=true). Remove existing placements before splitting or merging. Place individual segments with place_view_on_sheet and segment_index (0..N-1).",
             new()
             {
                 ["schedule_id"] = Id,

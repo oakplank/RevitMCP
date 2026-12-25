@@ -20,7 +20,7 @@ internal static partial class ModelTools
         };
     }
 
-    private static object ViewData(View v)
+    private static object ViewData(View v, bool includeRange = false, PlanRange? previousRange = null, long? clearedTemplate = null)
     {
         var result = new Dictionary<string, object?>
         {
@@ -29,19 +29,39 @@ internal static partial class ModelTools
             ["template_id"] = IdValue(v.ViewTemplateId), ["is_template"] = v.IsTemplate, ["printable"] = v.CanBePrinted,
             ["scale"] = v.Scale
         };
+        if (clearedTemplate.HasValue) result["cleared_template_id"] = clearedTemplate.Value;
+        AddPlanFamily(result, v);
         if (v.IsTemplate) return result;
+        result["title_on_sheet"] = SheetTitle(v);
         result["placement"] = v.GetPlacementOnSheetStatus().ToString();
         if (v is not (View3D or ViewPlan or ViewSection or ViewDrafting)) return result;
+#if !REVIT2025
+        result["saved_position_id"] = IdValue(v.ViewPositionId);
+#endif
         result["display_style"] = v.DisplayStyle.ToString();
         result["detail_level"] = v.DetailLevel.ToString();
         result["hide_annotations"] = v.AreAnnotationCategoriesHidden;
         result["up_axis"] = Point(v.UpDirection);
         result["right_axis"] = Point(v.RightDirection);
-        result["look_direction"] = Point(-v.ViewDirection);
+        // A reflected plan projects up even when Revit reports a positive Z
+        // ViewDirection for both floor and ceiling plans.
+        result["look_direction"] = Point(v is ViewPlan plan && PlanDirection(plan) == "up" ? XYZ.BasisZ : -v.ViewDirection);
         result["primary_view_id"] = IdValue(v.GetPrimaryViewId());
         result["dependent_view_ids"] = v.GetDependentViewIds().Select(id => id.Value).ToArray();
         if (v is ViewDrafting) return result;
+        if (includeRange && v is ViewPlan)
+        {
+            result["view_range"] = TryPlanRange(v)?.Describe();
+            if (previousRange != null) result["previous_view_range"] = previousRange.Describe();
+        }
         result["scope_box_id"] = ScopeId(v);
+        if (v.get_Parameter(BuiltInParameter.VIEW_PHASE)?.AsElementId() is { } phaseId &&
+            v.Document.GetElement(phaseId) is Phase phase)
+        {
+            result["phase_id"] = phase.Id.Value;
+            result["phase_name"] = phase.Name;
+            result["phase_filter_id"] = IdValue(v.get_Parameter(BuiltInParameter.VIEW_PHASE_FILTER)?.AsElementId());
+        }
         if (v.get_Parameter(BuiltInParameter.VIEWER_ANNOTATION_CROP_ACTIVE) is { } annotations)
         {
             result["annotation_crop"] = annotations.AsInteger() != 0;
@@ -71,6 +91,7 @@ internal static partial class ModelTools
         if (v is View3D space)
         {
             result["locked"] = space.IsLocked;
+            result["perspective"] = space.IsPerspective;
             result["eye_ft"] = Point(space.GetOrientation().EyePosition);
             if (space.IsSectionBoxActive) result["section_box"] = Frame(space.GetSectionBox());
         }
@@ -83,7 +104,7 @@ internal static partial class ModelTools
         if (target is ViewSheet { IsPlaceholder: true }) throw new ArgumentException("A placeholder sheet cannot be opened.");
         if (WorkingView.Current(ui)?.Id != target.Id) ui.ActiveView = target;
         var active = WorkingView.Require(ui);
-        if (active.Id != target.Id) throw new InvalidOperationException("Revit did not activate the requested view.");
+        if (active.Id != target.Id) throw new InvalidOperationException($"Revit kept view {active.Id.Value} active. To inspect view {target.Id.Value} without switching tabs, pass its view_id to capture_revit_view.");
         return new { status = "success", view = ViewInfo(active) };
     }
 
@@ -193,15 +214,8 @@ internal static partial class ModelTools
             v.CropBoxActive = true;
             v.Document.Regenerate();
             using var box = v.CropBox ?? throw new InvalidOperationException("The view has no crop box.");
-            var inverse = box.Transform.Inverse;
-            var points = (from x in new[] { a.X, b.X } from y in new[] { a.Y, b.Y } from z in new[] { a.Z, b.Z }
-                          select inverse.OfPoint(new XYZ(x, y, z))).ToArray();
-            var min = new XYZ(points.Min(p => p.X), points.Min(p => p.Y), box.Min.Z);
-            var max = new XYZ(points.Max(p => p.X), points.Max(p => p.Y), box.Max.Z);
-            if (max.X - min.X <= .001 || max.Y - min.Y <= .001) throw new ArgumentException("Crop projects to a line or point.");
-            box.Min = min;
-            box.Max = max;
-            v.CropBox = box;
+            using var bounds = new BoundingBoxXYZ { Min = a, Max = b };
+            FitCrop(v, box, BoxPoints(bounds), 0);
         }
         if (args.TryGetProperty("crop_active", out var enabled)) v.CropBoxActive = enabled.GetBoolean();
         if (args.TryGetProperty("crop_visible", out var visible)) v.CropBoxVisible = visible.GetBoolean();
@@ -267,6 +281,12 @@ internal static partial class ModelTools
                 throw new ArgumentException("Supply a compatible template_id or clear_template=true.");
             v.ViewTemplateId = template.Id;
         }
+        if (args.TryGetProperty("title_on_sheet", out _))
+        {
+            var title = v.get_Parameter(BuiltInParameter.VIEW_DESCRIPTION);
+            if (title == null || title.IsReadOnly || !title.Set(Nonblank(args, "title_on_sheet")))
+                throw new ArgumentException($"Title on Sheet is not writable for '{v.Name}'.");
+        }
         if (args.TryGetProperty("scale", out var scale)) v.Scale = scale.GetInt32();
         if (Text(args, "detail_level") is string detail) v.DetailLevel = Enum.Parse<ViewDetailLevel>(detail);
         if (Text(args, "display_style") is string style) v.DisplayStyle = Enum.Parse<DisplayStyle>(style);
@@ -282,6 +302,7 @@ internal static partial class ModelTools
     {
         var doc = ui.Document;
         var views = new List<View>();
+        object? copiedFrom = null;
         if (op == "create_view") views.Add(CreateView(doc, args));
         else if (op == "update_view" && args.TryGetProperty("view_ids", out _))
         {
@@ -298,6 +319,7 @@ internal static partial class ModelTools
             {
                 var option = Enum.Parse<ViewDuplicateOption>(Text(args, "duplicate_option") ?? "Duplicate");
                 if (!source.CanViewBeDuplicated(option)) throw new ArgumentException($"Cannot duplicate this view using {option}.");
+                copiedFrom = new { id = source.Id.Value, name = source.Name };
                 views.Add((View)doc.GetElement(source.Duplicate(option)));
             }
             else if (op == "create_view_template") views.Add(source.CreateViewTemplate());
@@ -306,14 +328,32 @@ internal static partial class ModelTools
         if (op == "update_view" && args.EnumerateObject().All(p =>
             BimCatalog.PreviewField(p.Name) || p.Name is "view_id" or "view_name" or "view_ids" or "kind"))
             throw new ArgumentException("Include at least one view setting to change.");
-        foreach (var view in views) ApplyViewSettings(view, args);
+        bool editRange = args.TryGetProperty("view_range", out var change);
+        bool reportRange = editRange || op is "create_view" or "duplicate_view" ||
+            Flag(args, "clear_template") || args.TryGetProperty("template_id", out _);
+        var cleared = new Dictionary<long, long?>();
+        var previous = new Dictionary<long, PlanRange>();
+        var ranges = new Dictionary<long, PlanRange>();
+        foreach (var view in views)
+        {
+            // Capture the original while the old template is still in force.
+            if (reportRange && op == "update_view" && TryPlanRange(view) is { } prior)
+                previous.Add(view.Id.Value, prior);
+            if (Flag(args, "clear_template")) cleared[view.Id.Value] = IdValue(view.ViewTemplateId);
+            ApplyViewSettings(view, args);
+            if (editRange) ranges[view.Id.Value] = SetPlanRange(view, change);
+        }
         object Read()
         {
             foreach (var v in views)
             {
+                if (ranges.TryGetValue(v.Id.Value, out var range)) range.Verify((ViewPlan)v);
+                if (args.TryGetProperty("title_on_sheet", out _) && SheetTitle(v) != Nonblank(args, "title_on_sheet"))
+                    throw new InvalidOperationException($"Title on Sheet changed on '{v.Name}'. Check later steps.");
                 if ((args.TryGetProperty("scale", out var scale) && v.Scale != scale.GetInt32())
                     || (Text(args, "detail_level") is string detail && v.DetailLevel.ToString() != detail)
                     || (Text(args, "display_style") is string style && v.DisplayStyle.ToString() != style)
+                    || (Flag(args, "clear_template") && v.ViewTemplateId != ElementId.InvalidElementId)
                     || (Flag(args, "clear_scope_box") && ScopeId(v) != null)
                     || (args.TryGetProperty("scope_box_id", out var scope) && ScopeId(v) != ParseId(scope))
                     || (args.TryGetProperty("hide_annotations", out var hidden) && hidden.GetBoolean() != v.AreAnnotationCategoriesHidden)
@@ -323,7 +363,9 @@ internal static partial class ModelTools
                     || (args.TryGetProperty("look_direction", out _) && (-v.ViewDirection).DotProduct(Direction(args, false)) < .9999))
                     throw new InvalidOperationException($"Revit did not retain the requested settings of {v.Name}. Check template controls or orientation.");
             }
-            return new { views = views.Select(ViewData).ToArray() };
+            var settings = views.Select(v => ViewData(v, reportRange, previous.GetValueOrDefault(v.Id.Value), cleared.GetValueOrDefault(v.Id.Value))).ToArray();
+            if (copiedFrom != null) return new { copied_from = copiedFrom, views = settings };
+            return new { views = settings };
         }
         return new(Read, ViewId: views[0].Id, ResultIds: views.Select(e => e.Id).ToArray());
     }
@@ -548,6 +590,7 @@ internal static partial class ModelTools
                 && t1 > t0;
         }
 
+        var trimmedDatumIds = new HashSet<long>();
         List<(Element Element, double OverflowMm)> FindOverflowElements()
         {
             var found = new List<(Element, double)>();
@@ -570,7 +613,7 @@ internal static partial class ModelTools
             foreach (Element e in viewCollector.WhereElementIsNotElementType())
             {
                 token.ThrowIfCancellationRequested();
-                if (e is View) continue;
+                if (e is View or SpatialElement) continue;
                 var cat = e.Category;
                 if (cat?.BuiltInCategory is BuiltInCategory.OST_Cameras or BuiltInCategory.OST_SectionBox) continue;
                 bool isNonModel = e is ReferencePlane or DatumPlane
@@ -584,7 +627,13 @@ internal static partial class ModelTools
                 {
                     double ex0 = double.PositiveInfinity, ex1 = double.NegativeInfinity;
                     double ey0 = double.PositiveInfinity, ey1 = double.NegativeInfinity;
-                    foreach (var pt in BoxPoints(b))
+                    // Revit can return the original 3D box after trimming
+                    // a grid. Recheck its actual endpoints in this drawing.
+                    IEnumerable<XYZ> points = BoxPoints(b);
+                    if (e is DatumPlane datum && trimmedDatumIds.Contains(e.Id.Value) &&
+                        datum.GetCurvesInView(DatumExtentType.ViewSpecific, v) is [Line line])
+                        points = [line.GetEndPoint(0), line.GetEndPoint(1)];
+                    foreach (var pt in points)
                     {
                         var lp = curInv.OfPoint(pt);
                         if (!double.IsFinite(lp.X) || !double.IsFinite(lp.Y)) continue;
@@ -601,7 +650,6 @@ internal static partial class ModelTools
             return found;
         }
 
-        var trimmedDatumIds = new List<long>();
         var hiddenOverflowIds = new List<long>();
         if (Flag(args, "hide_overflow_annotations"))
         {
@@ -677,6 +725,7 @@ internal static partial class ModelTools
             }
         }
 
+        string? scopeBlock = null;
         object Read()
         {
             if (!v.CropBoxActive || (targetScale.HasValue && v.Scale != targetScale.Value) ||
@@ -689,26 +738,42 @@ internal static partial class ModelTools
                     throw new InvalidOperationException($"Revit did not retain the fitted crop extents on '{v.Name}'. Check scope boxes or view templates.");
             }
             var remainingOverflow = FindOverflowElements();
-            return new
+            var report = explicitTargets
+                ? GraphicsScope(doc, v, targets.Select(e => e.Id).ToArray(), isolate: false)
+                : new Dictionary<string, object?>();
+            if (explicitTargets)
             {
-                view = ViewData(v),
-                fitted_element_count = fittedCount,
-                margin_ft = marginFt,
-                previous_scale = previousScale,
-                scale = v.Scale,
-                trimmed_datum_ids = trimmedDatumIds.ToArray(),
-                hidden_overflow_ids = hiddenOverflowIds.ToArray(),
-                overflow_count = remainingOverflow.Count,
-                overflow_elements = remainingOverflow.Take(20).Select(item => new
+                // A model box can be fitted on a completely different storey.
+                // Check the final view after all workflow steps have run.
+                report["unfitted_count"] = targets.Count - fittedCount;
+                if (report.GetValueOrDefault("in_view_count") is not int n || n == 0)
                 {
-                    element_id = item.Element.Id.Value,
-                    name = item.Element.Name,
-                    category = item.Element.Category?.Name,
-                    category_key = item.Element.Category?.BuiltInCategory.ToString(),
-                    overflow_mm = Math.Round(item.OverflowMm, 1)
-                }).ToArray()
-            };
+                    if (Flag(args, "allow_empty_crop")) report["allow_empty_crop"] = true;
+                    else scopeBlock = $"Could not confirm any of the {targets.Count} crop targets in '{v.Name}'. " +
+                        "Check the source view, view range and filters. Use allow_empty_crop only to match extents across views.";
+                }
+            }
+            report["view"] = ViewData(v);
+            report["fitted_element_count"] = fittedCount;
+            report["margin_ft"] = marginFt;
+            report["previous_scale"] = previousScale;
+            report["scale"] = v.Scale;
+            report["trimmed_datum_ids"] = trimmedDatumIds.ToArray();
+            report["hidden_overflow_ids"] = hiddenOverflowIds.ToArray();
+            if (hiddenOverflowIds.Count > 0)
+                report["hidden_overflow"] = hiddenOverflowIds.Take(20).Select(id =>
+                {
+                    var item = doc.GetElement(new ElementId(id));
+                    return new { element_id = id, category = item?.Category?.Name, name = item?.Name };
+                }).ToArray();
+            report["overflow_count"] = remainingOverflow.Count;
+            report["overflow_elements"] = remainingOverflow.Take(20).Select(item => new
+            {
+                element_id = item.Element.Id.Value, name = item.Element.Name, category = item.Element.Category?.Name,
+                category_key = item.Element.Category?.BuiltInCategory.ToString(), overflow_mm = Math.Round(item.OverflowMm, 1)
+            }).ToArray();
+            return report;
         }
-        return new(Read, ViewId: v.Id, ResultIds: [v.Id]);
+        return new(Read, ViewId: v.Id, ResultIds: [v.Id], CheckScope: () => scopeBlock);
     }
 }

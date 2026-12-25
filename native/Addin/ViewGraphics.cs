@@ -26,7 +26,7 @@ internal static partial class ModelTools
         object Read()
         {
             if (elements.Any(e => e.IsHidden(view) != hide))
-                throw new InvalidOperationException("Revit did not retain the requested per-element visibility.");
+                throw new InvalidOperationException("Element visibility no longer matches this step. In a workflow set it once per element.");
             return new { view_id = view.Id.Value, hidden = hide, modified = changes.Count, already_set = ids.Length - changes.Count };
         }
         return new(Read, ViewId: view.Id);
@@ -58,20 +58,39 @@ internal static partial class ModelTools
 
     private static object CategoryGraphics(View view, JsonElement args)
     {
-        var response = Page(args, "categories", Categories(view, args), c => CategorySettings(view, c));
+        Category[] categories;
+        if (Text(args, "parent_category_name") is { } parentName)
+        {
+            if (args.TryGetProperty("category_names", out _))
+                throw new ArgumentException("Use parent_category_name alone to list its subcategories.");
+            var parent = Category.GetCategory(view.Document, CategoryId(view.Document, parentName));
+            var sub = parent.SubCategories?.Cast<Category>() ?? [];
+            categories = sub.Where(c => Contains(c.Name, Text(args, "name_contains"))).OrderBy(c => c.Name).ToArray();
+        }
+        else categories = Categories(view, args);
+        var response = Page(args, "categories", categories, c => CategorySettings(view, c));
         response["view_id"] = view.Id.Value;
         response["template_id"] = IdValue(view.ViewTemplateId);
         return response;
     }
 
-    private static BimResult CategoryOverride(View view, JsonElement args)
+    private static void CheckTemplate(View view, BuiltInParameter setting)
     {
-        var patch = GraphicPatch(view.Document, args);
+        if (!TemplateControlled(view, setting)) return;
+        var template = view.Document.GetElement(view.ViewTemplateId);
+        throw new InvalidOperationException($"View template '{template.Name}' controls {setting} in '{view.Name}'. No template settings were changed.");
+    }
+
+    private static BimResult CategoryOverride(View view, JsonElement args, WorkflowGraphics? graphics, bool subcategories = false)
+    {
+        var patch = GraphicPatch(view, args, graphics, "category");
         bool setVisibility = args.TryGetProperty("hidden", out var hidden);
         if (patch == null && !setVisibility) throw new ArgumentException("Set visibility or one or more override fields.");
-        var categories = Categories(view, args);
+        var categories = subcategories ? TargetSubcategories(view.Document, args) : Categories(view, args);
+        foreach (var setting in categories.Select(c => c.CategoryType == CategoryType.Annotation
+            ? BuiltInParameter.VIS_GRAPHICS_ANNOTATION : BuiltInParameter.VIS_GRAPHICS_MODEL).Distinct())
+            CheckTemplate(view, setting);
         var before = categories.Select(c => CategorySettings(view, c)).ToArray();
-        var expected = new Dictionary<long, string>();
         foreach (var c in categories)
         {
             if (setVisibility)
@@ -82,8 +101,7 @@ internal static partial class ModelTools
             if (patch == null) continue;
             if (!view.IsCategoryOverridable(c.Id)) throw new ArgumentException($"Cannot override {c.Name} in this view.");
             using var old = view.GetCategoryOverrides(c.Id);
-            using var settings = patch(old);
-            expected.Add(c.Id.Value, JsonSerializer.Serialize(Settings(settings)));
+            using var settings = patch.Apply(old, c.Id);
             view.SetCategoryOverrides(c.Id, settings);
         }
         object Read()
@@ -91,18 +109,20 @@ internal static partial class ModelTools
             foreach (var c in categories)
             {
                 using var settings = patch == null ? null : view.GetCategoryOverrides(c.Id);
-                if ((setVisibility && view.GetCategoryHidden(c.Id) != hidden.GetBoolean()) ||
-                    (settings != null && expected[c.Id.Value] != JsonSerializer.Serialize(Settings(settings))))
-                    throw new InvalidOperationException($"Revit did not retain the settings for {c.Name}. Check template controls.");
+                if (setVisibility && view.GetCategoryHidden(c.Id) != hidden.GetBoolean())
+                    throw new InvalidOperationException($"Visibility for {c.Name} no longer matches this step. In a workflow set hidden once per category.");
+                if (settings != null) patch!.Verify(settings, c.Id, c.Name);
             }
             return new { view_id = view.Id.Value, before, after = categories.Select(c => CategorySettings(view, c)).ToArray() };
         }
-        return new(Read, ViewId: view.Id);
+        return new(Read, ViewId: view.Id, ResultIds: subcategories ? categories.Select(c => c.Id).ToArray() : null);
     }
 
-    private static object ViewFilters(View view)
+    private static Dictionary<string, object?> ViewFilters(View view, JsonElement args = default, ElementId? edited = null)
     {
-        var filters = view.GetOrderedFilters().Select(id =>
+        string? part = args.ValueKind == JsonValueKind.Object ? Text(args, "name_contains") : null;
+        var ids = view.GetOrderedFilters().Where(id => part == null || Contains(view.Document.GetElement(id)?.Name, part)).ToArray();
+        object Row(ElementId id)
         {
             var element = view.Document.GetElement(id);
             using var settings = view.GetFilterOverrides(id);
@@ -114,19 +134,32 @@ internal static partial class ModelTools
                 categories = (element as ParameterFilterElement)?.GetCategories()
                     .Select(c => Category.GetCategory(view.Document, c)?.Name).ToArray()
             };
-        }).ToArray();
-        return new { status = "success", view_id = view.Id.Value, template_id = IdValue(view.ViewTemplateId), filters };
+        }
+        if (args.ValueKind == JsonValueKind.Undefined)
+            return new()
+            {
+                ["status"] = "success", ["view_id"] = view.Id.Value, ["template_id"] = IdValue(view.ViewTemplateId),
+                ["affected_filter_id"] = edited?.Value, ["filters"] = ids.Select(Row).ToArray()
+            };
+        var page = Page(args, "filters", ids, Row, Math.Max(1, ids.Length));
+        page["view_id"] = view.Id.Value;
+        page["template_id"] = IdValue(view.ViewTemplateId);
+        return page;
     }
 
-    private static BimResult EditFilter(UIDocument ui, BimSession session, string op, JsonElement args, CancellationToken token)
+    private static BimResult EditFilter(UIDocument ui, BimSession session, string op, JsonElement args, CancellationToken token, WorkflowGraphics? graphics)
     {
         var doc = ui.Document;
+        string? scopeBlock = null;
         if (op == "create_selection_filter")
         {
             bool attach = Flag(args, "apply_to_view");
             if (!attach && (args.TryGetProperty("view_id", out _) || args.TryGetProperty("view_name", out _)))
                 throw new ArgumentException("Use apply_to_view=true to attach the selection filter.");
+            if (!attach && Flag(args, "allow_empty_view"))
+                throw new ArgumentException("allow_empty_view requires apply_to_view=true.");
             var target = attach ? GraphicsView(ui, args) : null;
+            if (target != null) CheckTemplate(target, BuiltInParameter.VIS_GRAPHICS_FILTERS);
             var ids = RequiredTargets(ui, session, args, token);
             var selection = SelectionFilterElement.Create(doc, Nonblank(args, "filter_name"));
             selection.SetElementIds(ids);
@@ -135,18 +168,25 @@ internal static partial class ModelTools
             {
                 if (!selection.GetElementIds().ToHashSet().SetEquals(ids) || target?.GetFilters().Contains(selection.Id) == false)
                     throw new InvalidOperationException("Revit did not retain the selection or attachment.");
-                return new { filter_id = selection.Id.Value, name = selection.Name, count = ids.Length, view_id = target?.Id.Value };
+                var report = target == null
+                    ? new Dictionary<string, object?> { ["count"] = ids.Length, ["view_id"] = null }
+                    : GraphicsScope(doc, target, ids, isolate: false);
+                if (target != null && target.GetFilterVisibility(selection.Id) && target.GetIsFilterEnabled(selection.Id))
+                    scopeBlock = RequireGraphicTargets(args, report, target);
+                report["filter_id"] = selection.Id.Value;
+                report["name"] = selection.Name;
+                return report;
             }
-            return new(Result, ViewId: target?.Id, ResultIds: [selection.Id]);
+            return new(Result, ViewId: target?.Id, ResultIds: [selection.Id], CheckScope: () => scopeBlock);
         }
 
         var view = GraphicsView(ui, args);
+        CheckTemplate(view, BuiltInParameter.VIS_GRAPHICS_FILTERS);
         var filter = Required<FilterElement>(doc, args, "filter_id");
         var id = filter.Id;
-        var patch = GraphicPatch(doc, args);
+        var patch = GraphicPatch(view, args, graphics, "filter");
         bool remove = Flag(args, "remove"), found = view.GetFilters().Contains(id);
         bool visible = args.TryGetProperty("visible", out var show), enabled = args.TryGetProperty("enabled", out var on);
-        string? expected = null;
         if (remove)
         {
             if (!found || patch != null || visible || enabled)
@@ -161,8 +201,7 @@ internal static partial class ModelTools
             if (patch != null)
             {
                 using var current = view.GetFilterOverrides(id);
-                using var updated = patch(current);
-                expected = JsonSerializer.Serialize(Settings(updated));
+                using var updated = patch.Apply(current, id);
                 view.SetFilterOverrides(id, updated);
             }
         }
@@ -170,11 +209,23 @@ internal static partial class ModelTools
         {
             if (view.GetFilters().Contains(id) == remove ||
                 (visible && view.GetFilterVisibility(id) != show.GetBoolean()) ||
-                (enabled && view.GetIsFilterEnabled(id) != on.GetBoolean()) ||
-                (expected != null && JsonSerializer.Serialize(Settings(view.GetFilterOverrides(id))) != expected))
-                throw new InvalidOperationException("Revit did not retain the filter edit. Check template controls.");
-            return ViewFilters(view);
+                (enabled && view.GetIsFilterEnabled(id) != on.GetBoolean()))
+                throw new InvalidOperationException("The filter no longer matches this step. Check template controls. In a workflow set visible, enabled or remove once per filter.");
+            if (patch != null)
+            {
+                using var actual = view.GetFilterOverrides(id);
+                patch.Verify(actual, id, filter.Name);
+            }
+            var report = ViewFilters(view, edited: id);
+            if (!remove && filter is SelectionFilterElement selected && view.GetFilterVisibility(id) && view.GetIsFilterEnabled(id) &&
+                (!found || visible || enabled || patch is { Empty: false }))
+            {
+                var scope = GraphicsScope(doc, view, selected.GetElementIds().ToArray(), isolate: false);
+                scopeBlock = RequireGraphicTargets(args, scope, view);
+                foreach (var item in scope) report[item.Key] = item.Value;
+            }
+            return report;
         }
-        return new(Read, ViewId: view.Id);
+        return new(Read, ViewId: view.Id, CheckScope: () => scopeBlock);
     }
 }

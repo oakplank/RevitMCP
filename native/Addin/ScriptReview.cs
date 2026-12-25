@@ -6,12 +6,19 @@ using System.Windows.Threading;
 
 namespace RevitMCP.Addin;
 
+// The person said no or did not answer. The operation never started.
+internal sealed class ReviewEnded(string reason, string message) : OperationCanceledException(message)
+{
+    internal string Reason => reason;
+}
+
 internal static class ScriptReview
 {
     // No action is the default. Closing the window or pressing Escape denies the request.
     internal static bool Ask(nint owner, string document, string view, string details, string? previewSummary,
-        string images, CancellationToken cancellation, bool house = false, bool bim = false)
+        string images, CancellationToken cancellation, bool house = false, EditReview? edit = null, long expiresAt = long.MaxValue)
     {
+        bool bim = edit != null;
         bool commit = previewSummary != null;
         var content = new DockPanel { Margin = new Thickness(20) };
         var window = new Window
@@ -20,7 +27,7 @@ internal static class ScriptReview
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             Width = Math.Min(860, SystemParameters.WorkArea.Width),
             Height = Math.Min(690, SystemParameters.WorkArea.Height),
-            MinWidth = 580, MinHeight = 500, FontSize = 14,
+            MinWidth = Math.Min(640, SystemParameters.WorkArea.Width), MinHeight = Math.Min(560, SystemParameters.WorkArea.Height), FontSize = 14,
             ShowInTaskbar = false, Content = content
         };
         _ = new WindowInteropHelper(window) { Owner = owner };
@@ -33,7 +40,7 @@ internal static class ScriptReview
 
         Add(new TextBlock
         {
-            Text = bim ? "Apply this change to the open model?" : house ? "Build this house in Revit?" :
+            Text = edit != null ? edit.Title : house ? "Build this house in Revit?" :
                 commit ? "Run again and keep the changes?" : "Preview this code without keeping its edits?",
             FontSize = 20, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap
         }, Dock.Top);
@@ -44,14 +51,26 @@ internal static class ScriptReview
             "3d" => "3D view",
             "active" => "Active view",
             "target" => "Target view",
+            "compare" => "Before and after images",
+            "detail" => "Annotation close-up",
             _ => "No images"
         };
+        string file = System.IO.Path.GetFileName(document);
+        string display = file.Length == 0 || file == document ? document : file + "    ·    " + document;
         Add(new TextBlock
         {
-            Text = $"{document}\n{capture}     •     Current view  {view}",
+            Text = $"{display}\n" + (bim ? "" : $"{capture}     •     ") + $"Current view  {view}" +
+                (SessionActivity.Reviewer is string client ? $"     •     Client {client[..6]}" : ""),
             TextTrimming = TextTrimming.CharacterEllipsis, ToolTip = $"{document}\n{view}",
             Margin = new Thickness(0, 6, 0, 8)
         }, Dock.Top);
+        void Notice(string text, Brush color, int height) =>
+            Add(new ScrollViewer
+            {
+                MaxHeight = height, Margin = new Thickness(0, 0, 0, 8), VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap, FontWeight = FontWeights.SemiBold, Foreground = color }
+            }, Dock.Top);
+        if (edit != null && edit.Context() is { Length: > 0 } context) Notice(context, SystemColors.WindowTextBrush, 46);
         if (commit)
             Add(new TextBlock
             {
@@ -59,10 +78,11 @@ internal static class ScriptReview
                     (house || bim ? "" : " Running the same code again can give different results."),
                 TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8)
             }, Dock.Top);
+        if (edit != null && edit.Attention() is { Length: > 0 } flags)
+            Notice(flags, SystemParameters.HighContrast ? SystemColors.WindowTextBrush : Brushes.DarkRed, 78);
         Add(new TextBlock
         {
-            Text = bim ? "Check the operation, target IDs and changes below. This edit will appear as one Undo step. " +
-                "Only the fixed operation shown will run. Results and images go to the MCP client." :
+            Text = bim ? "Apply runs this request again. Undo covers the model edit. Results and images go to the MCP client." :
                 house ? "Check the dimensions and openings against the source plan. The edits will appear as one Undo step. " +
                    "Results and images go to the MCP client." :
                    (commit ? "" : "No preview edits will remain visible in the project. ") +
@@ -76,6 +96,11 @@ internal static class ScriptReview
             Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
             Margin = new Thickness(0, house || bim ? 12 : 0, 0, 0)
         };
+        // Other clients can have reviews waiting behind this one. The Session window
+        // cannot take a click while a review is open, so offer the stop here.
+        var stop = new Button { Content = "Cancel and pause", Margin = new Thickness(0, 0, 10, 0), Padding = new Thickness(14, 6, 14, 6),
+            ToolTip = "Decline this request, clear all waiting requests and previews, and pause RevitMCP. Resume from Session." };
+        actions.Children.Add(stop);
         var cancel = new Button { Content = "Cancel", IsCancel = true, Padding = new Thickness(20, 6, 20, 6) };
         var run = new Button
         {
@@ -84,7 +109,7 @@ internal static class ScriptReview
         };
         actions.Children.Add(cancel);
         actions.Children.Add(run);
-        var countdown = new TextBlock { Text = "Review expires in 2:00", VerticalAlignment = VerticalAlignment.Center };
+        var countdown = new TextBlock { VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
         var footer = new DockPanel();
         DockPanel.SetDock(actions, Dock.Right);
         footer.Children.Add(actions);
@@ -101,7 +126,7 @@ internal static class ScriptReview
             }
         };
         if (!house && !bim) Add(trust, Dock.Bottom);
-        content.Children.Add(new TextBox
+        content.Children.Add(edit?.Body() ?? new TextBox
         {
             Text = details, IsReadOnly = true, FontFamily = new FontFamily("Consolas"), Padding = new Thickness(8),
             AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto
@@ -110,26 +135,45 @@ internal static class ScriptReview
             ? (commit ? "Trust and commit" : "Trust and preview")
             : (commit ? "Commit once" : "Preview once");
         run.Click += (_, _) => window.DialogResult = true;
+        bool halt = false;
+        stop.Click += (_, _) => { halt = true; window.Close(); };
         window.Loaded += (_, _) => cancel.Focus();
+        // The next review can open in the same place within milliseconds. The second
+        // half of a double-click must not approve a request nobody has read.
+        run.IsEnabled = false;
+        long readable = Environment.TickCount64 + 1000;
 
-        long deadline = Environment.TickCount64 + 120_000;
+        long deadline = Math.Min(expiresAt, Environment.TickCount64 + 120_000);
+        void Remaining(long ms)
+        {
+            long seconds = (Math.Max(0, ms) + 999) / 1000;
+            countdown.Text = $"Review expires in {seconds / 60}:{seconds % 60:00}";
+        }
+        Remaining(deadline - Environment.TickCount64);
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
         timer.Tick += (_, _) =>
         {
             long remaining = deadline - Environment.TickCount64;
             if (cancellation.IsCancellationRequested || remaining <= 0) { window.Close(); return; }
-            long seconds = (remaining + 999) / 1000;
-            countdown.Text = $"Review expires in {seconds / 60}:{seconds % 60:00}";
+            Remaining(remaining);
+            if (!run.IsEnabled && Environment.TickCount64 >= readable) run.IsEnabled = true;
         };
         timer.Start();
         bool? approved;
+        SessionActivity.Reviewing(true);
         try { approved = window.ShowDialog(); }
-        finally { timer.Stop(); }
-        cancellation.ThrowIfCancellationRequested();
+        finally { SessionActivity.Reviewing(false); timer.Stop(); }
+        if (halt)
+        {
+            App.Current?.Pause();
+            throw new ReviewEnded("declined", "The user cancelled this review and paused RevitMCP. Nothing ran. Do not retry.");
+        }
+        if (cancellation.IsCancellationRequested)
+            throw new ReviewEnded("cancelled", "Cancelled while waiting for review. Nothing ran.");
         if (Environment.TickCount64 >= deadline)
-            throw new OperationCanceledException("Review expired after two minutes. Nothing ran. Do not retry.");
+            throw new ReviewEnded("review_expired", "Review expired. Nothing ran. Do not retry.");
         if (approved != true)
-            throw new OperationCanceledException("Review cancelled. Nothing ran. Do not retry.");
+            throw new ReviewEnded("declined", "Review cancelled. Nothing ran. Do not retry.");
         return !house && !bim && trust.IsChecked == true;
     }
 }

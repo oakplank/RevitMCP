@@ -55,7 +55,8 @@ internal static class HouseSample
         return level;
     }
 
-    internal static object Build(UIApplication app, Document doc, CancellationToken cancellation)
+    internal static byte[] Build(UIApplication app, Document doc, CancellationToken cancellation,
+        PrepareReceipt prepare, Func<long> revision)
     {
         var plan = Resolve(doc, RequireEmptyGround(app, doc));
         cancellation.ThrowIfCancellationRequested();
@@ -63,34 +64,44 @@ internal static class HouseSample
         var view = WorkingView.Require(ui);
         const string label = "RevitMCP build Alder Bend";
         var edits = new ScriptEdits();
-        using var group = new TransactionGroup(doc, label);
-        ScriptEdits.Expect(group.Start(), TransactionStatus.Started);
-        JsonElement result;
+        using var group = new EditGroup(doc, label);
+        var receiptId = Guid.NewGuid().ToString("N");
         try
         {
             Func<object>? measure = null;
             edits.Apply(app, doc, label, () => measure = HouseBuilder.Prepare(app, plan, cancellation, edits), cancellation);
             if (edits.Deleted.Length != 0 || edits.Created.Length == 0)
                 throw new InvalidOperationException("Could not verify an additive sample build.");
-            result = JsonSerializer.SerializeToElement(measure!());
+            var result = JsonSerializer.SerializeToElement(measure!());
+            var documentId = ModelTools.DocumentId(doc);
+            string title = doc.Title;
+            byte[] Reply(bool framed) => JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                status = "success", mode = "commit", transaction = "Committed", approval = "sample_command",
+                document_id = documentId, document_title = title, receipt_id = receiptId, framed, result,
+                created_count = edits.Created.Length, changed_count = edits.Changed.Length,
+                deleted_count = edits.Deleted.Length, created_ids = edits.Created, changed_ids = edits.Changed,
+                deleted_ids = edits.Deleted
+            });
+            var record = prepare(HouseCatalog.Sample.Name, null, edits, receiptId, "sample_command");
+            var bytes = Reply(false);
+            if (bytes.Length > Protocol.ReplyLimit) throw new InvalidOperationException("The response exceeds 24 MiB.");
             cancellation.ThrowIfCancellationRequested();
-            ScriptEdits.Expect(group.Assimilate(), TransactionStatus.Committed);
+            group.Commit();
+            try { record(revision()); }
+            catch (Exception) { return ScriptEdits.IncompleteReceipt(bytes); }
+            if (Frame(ui, view, plan))
+            {
+                try { return Reply(true); }
+                catch (Exception) { } // Preserve the committed reply.
+            }
+            return bytes;
         }
-        finally
+        catch (Exception e) when (group.GetStatus() == TransactionStatus.Started)
         {
-            if (group.GetStatus() == TransactionStatus.Started)
-                ScriptEdits.Expect(group.RollBack(), TransactionStatus.RolledBack);
+            group.RollBack();
+            throw new RolledBackException(e.Message, e);
         }
-
-        bool framed = Frame(ui, view, plan);
-        return new
-        {
-            status = "success", mode = "commit", transaction = "Committed", approval = "sample_command",
-            document_id = ModelTools.DocumentId(doc), document_title = doc.Title, framed, result,
-            created_count = edits.Created.Length, changed_count = edits.Changed.Length,
-            deleted_count = edits.Deleted.Length, created_ids = edits.Created, changed_ids = edits.Changed,
-            deleted_ids = edits.Deleted
-        };
     }
 
     // A failed zoom must never make a committed build look safe to repeat.

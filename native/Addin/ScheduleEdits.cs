@@ -30,7 +30,10 @@ internal static partial class ModelTools
     {
         var doc = ui.Document;
         if (doc.IsReadOnly || doc.IsModifiable) throw new InvalidOperationException("Schedule audit needs a writable project.");
-        using var tx = new Transaction(doc, "RevitMCP inspect schedule fields");
+        // Even a rolled-back field probe can raise DocumentChanged. Only
+        // discard the event after Revit confirms the whole group rolled back.
+        using var group = new EditGroup(doc, "RevitMCP inspect schedule fields", commitsInside: false);
+        using var tx = new Transaction(doc, "Probe fields");
         ScriptEdits.Expect(tx.Start(), TransactionStatus.Started);
         try
         {
@@ -72,7 +75,11 @@ internal static partial class ModelTools
             result["formula_creation"] = "The Revit API does not expose a formula setter. Duplicate an existing schedule to retain its formulas.";
             return result;
         }
-        finally { ScriptEdits.Expect(tx.RollBack(), TransactionStatus.RolledBack); }
+        finally
+        {
+            ScriptEdits.Expect(tx.RollBack(), TransactionStatus.RolledBack);
+            group.RollBack();
+        }
     }
 
     private static ScheduleField ScheduleColumnByName(ScheduleDefinition d, string name)
@@ -312,10 +319,7 @@ internal static partial class ModelTools
                         throw new InvalidOperationException($"Schedule segment {i} did not retain a finite height limit.");
                 }
             }
-            var info = (Dictionary<string, object?>)ScheduleInfo(schedule);
-            if (requestedHeightsFt != null)
-                info["requested_body_heights_mm"] = requestedHeightsFt.Select(h => Math.Round(h * PaperMm, 2)).ToArray();
-            return info;
+            return ScheduleInfo(schedule, requestedHeightsFt);
         }
 
         return new(Read, ViewId: schedule.Id, ResultIds: [schedule.Id], ForceChanged: stateChanged);

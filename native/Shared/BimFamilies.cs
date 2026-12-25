@@ -27,7 +27,7 @@ internal static partial class BimCatalog
             ["include_tag_layout"] = Flag
         };
         yield return Op("bim_elements", "inspect_family",
-            "Deeply inspects a loaded family or family symbol (family_id or type_id): placement type, hosting requirements, editability, all loaded types with instance counts (including tags) and key type parameters, symbol geometry bounds in feet, MEP connectors, and for tag families usage across views/sheets plus optional include_tag_layout=true inspection of label text styles, wrapping width, 2027 label bindings, and editability blockers.",
+            "Inspect a loaded family or type, placement, hosting and editability. Use family_id or type_id for type parameters, counts and geometry bounds in feet. MEP connectors come from one placed instance. An unplaced type returns null. For physical joints use inspect_mep_connections. Tag families include usage by view and sheet. Set include_tag_layout=true for label styles, wrapping width, 2027 bindings and edit limits.",
             inspect, action: BimAction.Read, check: args =>
             {
                 bool family = args.TryGetProperty("family_id", out _);
@@ -36,7 +36,7 @@ internal static partial class BimCatalog
             });
 
         yield return Op("bim_model", "load_family",
-            "Loads a .rfa family file (or specific named types via symbol_names) into the project using deterministic non-interactive load options. Preview rolls back cleanly; commit retains the loaded family and types.",
+            "Load a family file into the project, or only the types in symbol_names. Use an .rfa file. The preview rolls back. Commit to keep the loaded family and types.",
             new()
             {
                 ["file_path"] = Str(512), ["symbol_names"] = Many(Str(100), 100),
@@ -70,7 +70,7 @@ internal static partial class BimCatalog
             parameters);
 
         yield return Op("bim_parameters", "create_project_parameter",
-            "Binds a new shared parameter to specified categories as an instance or type parameter. Uses an existing or newly created definition in the project's shared parameter file (or a specified shared_parameters_file path), restoring the application's prior shared parameter file path afterward.",
+            "Bind a shared parameter to categories by instance or type. Use the existing group_name to reuse a GUID. Check creates_shared_parameter_file before commit. The file must remain unchanged since preview. Undo covers only the model.",
             new()
             {
                 ["name"] = Str(128),

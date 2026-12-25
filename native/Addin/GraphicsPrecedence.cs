@@ -14,7 +14,15 @@ internal sealed record GraphicValues(
     string? CutFillColor = null,
     string? CutFillPattern = null,
     int? Transparency = null,
-    bool? Halftone = null);
+    bool? Halftone = null,
+    string? SurfaceBackgroundColor = null,
+    string? SurfaceBackgroundPattern = null,
+    string? CutBackgroundColor = null,
+    string? CutBackgroundPattern = null,
+    bool SurfaceFillVisible = true,
+    bool CutFillVisible = true,
+    bool SurfaceBackgroundVisible = true,
+    bool CutBackgroundVisible = true);
 
 internal sealed record GraphicLayer(
     string SourceKind,
@@ -28,8 +36,11 @@ internal sealed record EffectiveAttribute(
     string SourceKind,
     string SourceName,
     long? SourceId,
-    bool LockedByTemplate,
-    string RecommendedAction);
+    bool LockedByTemplate)
+{
+    public string Operation => GraphicsPrecedence.Operation(SourceKind, SourceName);
+    public string RecommendedAction => GraphicsPrecedence.RecommendedAction(SourceKind, LockedByTemplate, SourceName);
+}
 
 // Pure precedence model for graphics override diagnostics.
 // Revit applies view overrides in this order: element override, filters in
@@ -50,7 +61,9 @@ internal static class GraphicsPrecedence
     [
         "projection_color", "cut_color", "projection_weight", "cut_weight",
         "projection_pattern", "cut_pattern", "surface_fill_color", "surface_fill_pattern",
-        "cut_fill_color", "cut_fill_pattern", "transparency", "halftone"
+        "cut_fill_color", "cut_fill_pattern", "transparency", "halftone",
+        "surface_background_color", "surface_background_pattern", "cut_background_color", "cut_background_pattern",
+        "surface_fill_visible", "cut_fill_visible", "surface_background_visible", "cut_background_visible"
     ];
 
     internal static IReadOnlyDictionary<string, EffectiveAttribute> Resolve(IReadOnlyList<GraphicLayer> orderedLayers)
@@ -72,33 +85,41 @@ internal static class GraphicsPrecedence
             {
                 var value = ValueOf(layer.Values, attribute);
                 if (value == null) continue;
-                winner = new EffectiveAttribute(value, layer.SourceKind, layer.SourceName, layer.SourceId,
-                    layer.LockedByTemplate, RecommendedAction(layer.SourceKind, layer.LockedByTemplate, layer.SourceName));
+                winner = new EffectiveAttribute(value, layer.SourceKind, layer.SourceName, layer.SourceId, layer.LockedByTemplate);
                 break;
             }
-            resolved[attribute] = winner ?? new EffectiveAttribute(null, ViewDefault, "Revit view default", null, false,
-                RecommendedAction(ViewDefault, false, null));
+            // Sparse fields add no context on ordinary drawings.
+            if (winner == null && (attribute.Contains("_background_") || attribute.EndsWith("_visible", StringComparison.Ordinal)))
+                continue;
+            resolved[attribute] = winner ?? new EffectiveAttribute(null, ViewDefault, "Revit view default", null, false);
         }
         return resolved;
     }
 
+    internal static string Operation(string sourceKind, string? sourceName) => sourceKind switch
+    {
+        ViewFilter => "set_view_filter",
+        SubcategoryOverride => "set_subcategory_graphics",
+        ObjectStyle when sourceName?.Contains("Subcategory", StringComparison.OrdinalIgnoreCase) == true
+            => "set_subcategory_graphics",
+        ObjectStyle or CategoryOverride => "set_category_graphics",
+        Material => "update_material",
+        _ => "override_element_graphics"
+    };
+
     internal static string RecommendedAction(string sourceKind, bool lockedByTemplate, string? sourceName = null)
     {
+        string topic = sourceKind == Material ? "bim_materials" : "bim_graphics";
+        string target = $"{topic}.{Operation(sourceKind, sourceName)}";
         string action = sourceKind switch
         {
-            ElementOverride => "bim_graphics.override_element_graphics (reset=true clears it)",
-            ViewFilter => "bim_graphics.set_view_filter",
-            PhaseOverride => "Revit phase filter override; change the phase filter or use bim_graphics.override_element_graphics",
-            CategoryOverride => "bim_graphics.set_category_graphics",
-            SubcategoryOverride => "bim_graphics.set_subcategory_graphics",
-            ObjectStyle => sourceName?.Contains("Subcategory", StringComparison.OrdinalIgnoreCase) == true
-                ? "bim_graphics.set_subcategory_graphics"
-                : "bim_graphics.set_category_graphics",
-            Material => "bim_materials.update_material",
-            _ => "bim_graphics.override_element_graphics or bim_graphics.set_category_graphics"
+            ElementOverride => $"{target} (color=default clears line colors, reset=true clears all overrides)",
+            PhaseOverride => $"Revit phase filter override. Change the phase filter or use {target}",
+            ViewDefault => $"{target} or bim_graphics.set_category_graphics",
+            _ => target
         };
         if (lockedByTemplate)
-            action += "; controlled by the view template: edit the template or detach it with bim_views.update_view";
+            action += ". The view template controls this setting. Edit the template or detach it with bim_views.update_view.";
         return action;
     }
 
@@ -147,6 +168,14 @@ internal static class GraphicsPrecedence
         "surface_fill_pattern" => Normalize(values.SurfaceFillPattern),
         "cut_fill_color" => Normalize(values.CutFillColor),
         "cut_fill_pattern" => Normalize(values.CutFillPattern),
+        "surface_background_color" => Normalize(values.SurfaceBackgroundColor),
+        "surface_background_pattern" => Normalize(values.SurfaceBackgroundPattern),
+        "cut_background_color" => Normalize(values.CutBackgroundColor),
+        "cut_background_pattern" => Normalize(values.CutBackgroundPattern),
+        "surface_fill_visible" => values.SurfaceFillVisible ? null : "false",
+        "cut_fill_visible" => values.CutFillVisible ? null : "false",
+        "surface_background_visible" => values.SurfaceBackgroundVisible ? null : "false",
+        "cut_background_visible" => values.CutBackgroundVisible ? null : "false",
         "transparency" => values.Transparency?.ToString(CultureInfo.InvariantCulture),
         "halftone" => values.Halftone is { } halftone ? (halftone ? "true" : "false") : null,
         _ => null

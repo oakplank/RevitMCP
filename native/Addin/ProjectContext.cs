@@ -17,6 +17,14 @@ internal static partial class ModelTools
             elements.WherePasses(new ElementDesignOptionFilter(Required<DesignOption>(doc, args, "design_option_id").Id));
         if (Flag(args, "main_model_only"))
             elements.WherePasses(new ElementDesignOptionFilter(ElementId.InvalidElementId));
+        if (Flag(args, "primary_design_only"))
+        {
+            using var options = new FilteredElementCollector(doc);
+            var include = new List<ElementFilter> { new ElementDesignOptionFilter(ElementId.InvalidElementId) };
+            foreach (DesignOption option in options.OfClass(typeof(DesignOption)))
+                if (option.IsPrimary) include.Add(new ElementDesignOptionFilter(option.Id));
+            elements.WherePasses(include.Count == 1 ? include[0] : new LogicalOrFilter(include));
+        }
         if (args.TryGetProperty("phase_id", out _))
         {
             var phase = Required<Phase>(doc, args, "phase_id");
@@ -39,8 +47,30 @@ internal static partial class ModelTools
         };
     }
 
+    // Resolve the link in the host view first. Filtering a link in a view
+    // whose geometry hasn't been built can terminate Revit.
+    private static FilteredElementCollector? VisibleLink(FilteredElementCollector host, View view, RevitLinkInstance? link)
+    {
+        if (link == null) return null;
+        if (!host.OfClass(typeof(RevitLinkInstance)).ToElementIds().Contains(link.Id))
+            throw new ArgumentException("That link instance is not visible in this view. Choose a visible link.");
+        return new FilteredElementCollector(view.Document, view.Id, link.Id);
+    }
+
     private static Document LoadedLink(RevitLinkInstance link) => link.GetLinkDocument()
         ?? throw new ArgumentException($"Link {link.Id.Value} is unloaded. Read get_project_context for available placements.");
+
+    private static void ReportUnscannedLinks(Document doc, Dictionary<string, object?> page)
+    {
+        using var query = new FilteredElementCollector(doc);
+        var links = query.OfClass(typeof(RevitLinkInstance)).Cast<RevitLinkInstance>()
+            .GroupBy(l => l.GetLinkDocument() == null ? "unloaded_links_not_scanned" : "loaded_links_not_scanned");
+        foreach (var group in links)
+        {
+            page[group.Key] = group.Take(8).Select(l => new { link_instance_id = l.Id.Value, name = l.Name }).ToArray();
+            if (group.Count() > 8) page[group.Key + "_truncated"] = true;
+        }
+    }
 
     private static object ProjectContext(Document host, JsonElement args)
     {
@@ -74,10 +104,12 @@ internal static partial class ModelTools
     {
         var link = Required<RevitLinkInstance>(host, args, "link_instance_id");
         var doc = LoadedLink(link);
-        var matches = MatchingIds(doc, args, token, out _);
+        var coverage = new QueryCoverage(doc, args);
+        var matches = MatchingIds(doc, args, token, out _, coverage: coverage, link: link);
         using var transform = link.GetTransform();
         var names = Names(args, "parameter_names");
-        var page = Page(args, "elements", matches, id =>
+        var page = args.TryGetProperty("table", out var table) ? ParameterTable(doc, matches, args, table, token, linked: true)
+            : Page(args, "elements", matches, id =>
         {
             token.ThrowIfCancellationRequested();
             var e = doc.GetElement(id);
@@ -110,7 +142,7 @@ internal static partial class ModelTools
                 linked_element_id = e.Id.Value, linked_unique_id = e.UniqueId, linked_type_id = IdValue(e.GetTypeId()),
                 linked_level_id = IdValue(e.LevelId), linked_host_id = family?.Host?.Id.Value,
                 has_phase_parameters = e.HasPhases(), phase_status = args.TryGetProperty("phase_id", out var phase)
-                    ? e.GetPhaseStatus(new ElementId(ParseId(phase))).ToString() : null,
+                    ? e.GetPhaseStatus(new ElementId(ParsePhaseId(phase))).ToString() : null,
                 category = e.Category?.Name, name = e.Name, family_name = type?.FamilyName, type_name = type == null ? null : TypeName(type),
                 host_location_ft = location, host_bounds_ft = bounds,
                 host_facing_axis = family?.FacingOrientation is XYZ front ? Point(transform.OfVector(front)) : null,
@@ -118,6 +150,7 @@ internal static partial class ModelTools
                 typed_properties = names.Length > 0 ? Parameters(e, type, names) : null
             };
         }, 50);
+        coverage.Report(page);
         page["link"] = LinkInfo(link);
         page["document_id"] = DocumentId(host);
         return page;

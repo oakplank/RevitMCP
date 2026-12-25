@@ -101,7 +101,7 @@ internal static partial class ModelTools
         return null;
     }
 
-    private static object ScheduleInfo(ViewSchedule schedule)
+    private static object ScheduleInfo(ViewSchedule schedule, double[]? requestedHeightsFt = null)
     {
         var summary = ScheduleSummary(schedule);
         var def = schedule.Definition;
@@ -130,6 +130,8 @@ internal static partial class ModelTools
         summary["is_split"] = isSplit;
         summary["segment_count"] = segmentCount;
         summary["segment_heights_mm"] = segmentHeightsMm;
+        if (requestedHeightsFt != null)
+            summary["requested_body_heights_mm"] = requestedHeightsFt.Select(h => Math.Round(h * PaperMm, 2)).ToArray();
         summary["settings"] = new
         {
             itemized = def.IsItemized, show_headers = def.ShowHeaders, show_title = def.ShowTitle,

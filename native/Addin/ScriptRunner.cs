@@ -7,14 +7,18 @@ using Autodesk.Revit.UI;
 
 namespace RevitMCP.Addin;
 
+// Finalize the warning comparison before assimilation. Only the receipt write
+// should remain after Revit has made an edit permanent.
+internal delegate Action<long> PrepareReceipt(string operation, string? token, ScriptEdits edits, string receiptId, string approval);
+
 // All entry points run on Revit's UI thread. A pipe gets one outstanding
 // preview. Its token does not grant permission to execute anything.
 internal sealed class ScriptRunner(TimeProvider? clock = null,
-    Func<Document, Action<string, string?, long, long[], long[], long[]>>? beginJournal = null)
+    Func<Document, PrepareReceipt>? beginJournal = null)
 {
     private sealed record Grant(string Session, Document Document, long Issued);
     private sealed record Preview(string Token, string Tool, string? Code, byte[]? Assembly, HousePlan? Plan,
-        Document Document, long ViewId, long[] Selection, long Revision, long Issued, ScriptImages Images, ScriptEdits Edits);
+        Document Document, long ViewId, WorkingView.Pick[] Selection, long Revision, long Issued, ScriptImages Images, ScriptEdits Edits);
 
     private readonly Dictionary<string, Preview> previews = new();
     private readonly TimeProvider timer = clock ?? TimeProvider.System;
@@ -49,8 +53,9 @@ internal sealed class ScriptRunner(TimeProvider? clock = null,
         };
     }
 
-    internal bool HasTrust => grant != null && timer.GetElapsedTime(grant.Issued) < TimeSpan.FromMinutes(30)
-        && grant.Document.IsValidObject;
+    internal string? TrustedSession => grant is { } value && timer.GetElapsedTime(value.Issued) < TimeSpan.FromMinutes(30)
+        ? value.Session : null;
+    internal bool HasTrust => TrustedSession != null && grant!.Document.IsValidObject;
     private bool Expired(Preview preview) => timer.GetElapsedTime(preview.Issued) >= TimeSpan.FromMinutes(10);
 
     internal void Revoke()
@@ -85,31 +90,47 @@ internal sealed class ScriptRunner(TimeProvider? clock = null,
             throw new ArgumentException("Only a typed house commit supports automatic building.");
         string? source = args.TryGetProperty("code", out var body) ? body.GetString() : null;
         string? token = args.TryGetProperty("preview_token", out var key) ? key.GetString() : null;
-        long viewId = view.Id.Value;
-        long[] selection = SelectedIds(ui);
-        long startRevision = revision();
-        previews.Remove(sessionId, out var saved);
-        if (commit)
-        {
-            if (saved == null || saved.Tool != name || saved.Token != token || (source != null && source != saved.Code)
-                || !saved.Document.IsValidObject || !saved.Document.Equals(doc) || saved.ViewId != viewId
-                || saved.Revision != startRevision || !saved.Selection.SequenceEqual(selection)
-                || Expired(saved))
-                throw new InvalidOperationException("Missing, stale or mismatched preview. Preview the edit again.");
-            source = saved.Code;
-        }
-        else
-        {
-            saved = null;
-            if (token != null) throw new ArgumentException("Use preview_token only with mode=commit.");
-        }
-
-        if (commit && args.EnumerateObject().Any(p => p.Name is "capture" or "pixel_size" or "focus_ids"))
+        // A malformed call runs nothing. Reject it before it can spend a reviewed preview.
+        bool hasPlan = args.TryGetProperty("plan", out var data);
+        if (!commit && token != null) throw new ArgumentException("Use preview_token only with mode=commit.");
+        if (commit && args.EnumerateObject().Any(p => p.Name is "capture" or "pixel_size" or "focus_ids" or "allow_clear_redo"))
             throw new ArgumentException("Commit uses the exact preview capture. Send only mode and preview_token.");
         if (!house && args.TryGetProperty("capture", out var capture) && capture.ValueEquals("target") && args.TryGetProperty("focus_ids", out _))
             throw new ArgumentException("For capture=target omit focus_ids and return a view_id from the script.");
+        if (house && (args.TryGetProperty("code", out _) || commit == hasPlan))
+            throw new ArgumentException("Supply plan for preview. For commit supply the preview token without a plan.");
+        if (!house && !commit && (string.IsNullOrWhiteSpace(source) || source.Length > 32000))
+            throw new ArgumentException("Provide 1 to 32000 characters of C# code for preview.");
+        string documentId = ModelTools.DocumentId(doc);
+        long viewId = view.Id.Value;
+        var selection = WorkingView.Selection(ui);
+        long startRevision = revision();
+        if (commit && previews.TryGetValue(sessionId, out var pending) && pending.Token != token)
+            throw new InvalidPreviewException("token_mismatch", "This token does not match the last preview. This request did not replace that preview.");
+        previews.Remove(sessionId, out var saved);
+        if (commit)
+        {
+            if (saved == null)
+                throw new InvalidPreviewException("no_pending_preview", "Missing or stale preview. Only one C# or house preview is kept per connection.");
+            if (saved.Tool != name || saved.Token != token || (source != null && source != saved.Code))
+                throw new InvalidPreviewException("token_mismatch", "Mismatched or stale preview. Commit the reviewed operation with its exact token.");
+            if (!saved.Document.IsValidObject || !saved.Document.Equals(doc))
+                throw new InvalidPreviewException("document_changed", "The preview is stale. The active document changed.");
+            if (saved.ViewId != viewId)
+                throw new InvalidPreviewException("view_changed", "The preview is stale. The active view changed.");
+            if (!saved.Selection.SequenceEqual(selection))
+                throw new InvalidPreviewException("selection_changed", "The preview is stale. The selection changed.");
+            if (saved.Revision != startRevision)
+                throw new InvalidPreviewException("model_changed", "The preview is stale. The model changed.");
+            if (Expired(saved))
+                throw new InvalidPreviewException("expired", "The preview is stale. Its ten minutes elapsed.");
+            source = saved.Code;
+        }
+        else saved = null;
         var images = ScriptImages.Read(args, saved?.Images, house ? "both" : "none");
         string document = string.IsNullOrEmpty(doc.PathName) ? doc.Title : doc.PathName;
+        long Deadline() => saved == null ? long.MaxValue :
+            Environment.TickCount64 + 600_000 - (long)timer.GetElapsedTime(saved.Issued).TotalMilliseconds;
         bool trusted = false, grantTrust = false;
         byte[]? assembly = null;
         HousePlan? plan = null;
@@ -117,9 +138,6 @@ internal sealed class ScriptRunner(TimeProvider? clock = null,
         {
             // Only this fixed operation can preview without a popup. Never accept
             // a code body on this path or apply a script trust grant to a house.
-            bool hasPlan = args.TryGetProperty("plan", out var data);
-            if (args.TryGetProperty("code", out _) || commit == hasPlan)
-                throw new ArgumentException("Supply plan for preview. For commit supply the preview token without a plan.");
             plan = saved?.Plan ?? PlanReader.Read(data);
             if (commit)
             {
@@ -130,46 +148,68 @@ internal sealed class ScriptRunner(TimeProvider? clock = null,
                 CheckText(details);
                 if (automatic)
                 {
-                    if (!target.ValueEquals(ModelTools.DocumentId(doc)))
+                    if (!target.ValueEquals(documentId))
                         throw new InvalidOperationException("The automatic build is bound to a different document.");
                     HouseSample.RequireEmptyGround(app, doc);
                 }
                 else
                     ScriptReview.Ask(app.MainWindowHandle, document, view.Name, details, saved!.Edits.Summary,
-                        images.Mode, cancellation, house: true);
+                        images.Mode, cancellation, house: true, expiresAt: Deadline());
             }
         }
         else
         {
-            if (string.IsNullOrWhiteSpace(source) || source.Length > 32000)
-                throw new ArgumentException("Provide 1 to 32000 characters of C# code for preview.");
-            CheckText(source);
+            CheckText(source!);
+            // Compile first, as mode=check does. Do not ask a person to read code that cannot
+            // run. A commit uses the actual bytes previewed, with fresh script state.
+            assembly = saved?.Assembly ?? Compile.Value(source!, cancellation);
             trusted = HasTrust && grant!.Session == sessionId && grant.Document.Equals(doc);
-            grantTrust = !trusted && ScriptReview.Ask(app.MainWindowHandle, document, view.Name, source,
-                saved?.Edits.Summary, images.Mode, cancellation);
+            grantTrust = !trusted && ScriptReview.Ask(app.MainWindowHandle, document, view.Name, source!,
+                saved?.Edits.Summary, images.Mode, cancellation, expiresAt: Deadline());
             cancellation.ThrowIfCancellationRequested();
-            // A commit uses the actual bytes previewed, with fresh script state.
-            assembly = saved?.Assembly ?? Compile.Value(source, cancellation);
         }
-        void CheckContext()
+        void CheckContext(long[]? deleted = null, string message = "The document, view or selection changed. Preview again.")
         {
             var current = app.ActiveUIDocument;
-            if (!doc.IsValidObject || current == null || !doc.Equals(current.Document)
-                || WorkingView.Current(current)?.Id.Value != viewId || !selection.SequenceEqual(SelectedIds(current)))
-                throw new InvalidOperationException("The document, view or selection changed. Preview again.");
+            // Revit drops deleted elements from the selection. Typed edits compare it the same way.
+            if (!doc.IsValidObject || current == null || !doc.Equals(current.Document) || documentId != ModelTools.DocumentId(doc)
+                || WorkingView.Current(current)?.Id.Value != viewId
+                || !WorkingView.SameSelection(current, selection, deleted))
+                throw new InvalidOperationException(message);
         }
-        CheckContext();
-        if (revision() != startRevision || (saved != null && Expired(saved))
-            || (trusted && !HasTrust))
-            throw new InvalidOperationException("Model changed or approval expired. Preview again.");
+        if (commit)
+        {
+            var current = app.ActiveUIDocument;
+            if (!doc.IsValidObject || current == null || !doc.Equals(current.Document) || documentId != ModelTools.DocumentId(doc))
+                throw new InvalidPreviewException("document_changed", "The active document changed during review.");
+            if (WorkingView.Current(current)?.Id.Value != viewId)
+                throw new InvalidPreviewException("view_changed", "The active view changed during review.");
+            if (!WorkingView.SameSelection(current, selection, null))
+                throw new InvalidPreviewException("selection_changed", "The selection changed during review.");
+            if (revision() != startRevision)
+                throw new InvalidPreviewException("model_changed", "The model changed during review.");
+            if (Expired(saved!) || (trusted && !HasTrust))
+                throw new InvalidPreviewException("expired", "The preview or approval expired.");
+        }
+        else
+        {
+            CheckContext();
+            if (revision() != startRevision || (trusted && !HasTrust))
+                throw new InvalidOperationException("Model changed or approval expired. Preview again.");
+        }
         cancellation.ThrowIfCancellationRequested();
         if (grantTrust) grant = new Grant(sessionId, doc, timer.GetTimestamp());
 
+        // Reading the review must not use up the time the approved edit needs.
+        var client = cancellation;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(client);
+        budget.CancelAfter(TimeSpan.FromMinutes(3));
+        cancellation = budget.Token;
         var edits = new ScriptEdits();
         string label = house ? "RevitMCP build house" : "RevitMCP script";
         var recordJournal = commit ? beginJournal?.Invoke(doc) : null;
-        using var group = new TransactionGroup(doc, label);
-        ScriptEdits.Expect(group.Start(), TransactionStatus.Started);
+        var receiptId = recordJournal == null ? null : Guid.NewGuid().ToString("N");
+        using var group = new EditGroup(doc, label);
         try
         {
             JsonElement result = default;
@@ -194,52 +234,73 @@ internal sealed class ScriptRunner(TimeProvider? clock = null,
                 ? items.EnumerateArray().Select(e => e.GetProperty("element_id").GetInt64()).ToArray()
                 : edits.Created;
             var captures = images.Capture(app, doc, focus, result);
-            if (!commit) token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+            // A read has no Undo item. A receipt for it could claim the next Undo.
+            bool changed = edits.Created.Length + edits.Changed.Length + edits.Deleted.Length != 0;
+            if (!commit && changed) token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
             // Materialize and size the response while the model can still roll
             // back. Multiple large PNGs can exceed the combined transport limit.
+            long issued = timer.GetTimestamp();
+            string approval = house && !commit ? "typed_preview" : automatic ? "automatic_house" :
+                trusted || grantTrust ? "trusted_session" : "once";
             var bytes = JsonSerializer.SerializeToUtf8Bytes(new
             {
                 status = "success",
                 mode = commit ? "commit" : "preview",
                 transaction = commit ? "Committed" : "RolledBack",
-                approval = house && !commit ? "typed_preview" : automatic ? "automatic_house" :
-                    trusted || grantTrust ? "trusted_session" : "once",
+                approval,
                 preview_token = commit ? null : token,
+                expires_at_utc = commit || token == null ? (DateTimeOffset?)null : timer.GetUtcNow().AddMinutes(10),
+                commit_blocked = changed ? null : "No element changes recorded. There is nothing to commit.",
+                receipt_id = receiptId,
                 result, captures,
-                created_ids = edits.Created.Take(500).ToArray(), created_count = edits.Created.Length,
-                changed_ids = edits.Changed.Take(500).ToArray(), changed_count = edits.Changed.Length,
-                deleted_ids = edits.Deleted.Take(500).ToArray(), deleted_count = edits.Deleted.Length
+                created_ids = edits.Created.Take(500).ToArray(), created_count = edits.Created.Length, created_ids_truncated = edits.Created.Length > 500,
+                changed_ids = edits.Changed.Take(500).ToArray(), changed_count = edits.Changed.Length, changed_ids_truncated = edits.Changed.Length > 500,
+                deleted_ids = edits.Deleted.Take(500).ToArray(), deleted_count = edits.Deleted.Length, deleted_ids_truncated = edits.Deleted.Length > 500
             });
             if (bytes.Length > Protocol.ReplyLimit)
                 throw new ArgumentException("Response exceeds 24 MiB. Use a smaller pixel_size or fewer images.");
             cancellation.ThrowIfCancellationRequested();
+            // Test before rollback as well, so a preview cannot pass a script that no commit would accept.
+            CheckContext(edits.Deleted, commit ? "The document, view or selection changed. Preview again."
+                : "This script changes the active view or selection, so it cannot be committed. Remove that and preview again.");
             if (commit)
             {
-                CheckContext();
                 cancellation.ThrowIfCancellationRequested();
-                ScriptEdits.Expect(group.Assimilate(), TransactionStatus.Committed);
-                recordJournal?.Invoke(name, saved?.Token, revision(), edits.Created, edits.Changed, edits.Deleted);
-                if (automatic) HouseSample.Frame(ui, view, plan!);
+                var record = recordJournal?.Invoke(name, saved?.Token, edits, receiptId!, approval);
+                cancellation.ThrowIfCancellationRequested();
+                group.Commit();
+                try { record?.Invoke(revision()); }
+                catch (Exception) { bytes = ScriptEdits.IncompleteReceipt(bytes); }
+                if (automatic)
+                {
+                    try { HouseSample.Frame(ui, view, plan!); }
+                    catch (Exception) { } // A framing failure cannot undo a completed build.
+                }
             }
             else
             {
-                ScriptEdits.Expect(group.RollBack(), TransactionStatus.RolledBack);
+                group.RollBack();
                 WorkingView.RestoreSelection(ui, selection);
                 CheckContext();
                 // The inner commit and group rollback can each raise DocumentChanged.
                 // Bind to the revision AFTER both, including any temporary capture views.
-                previews[sessionId] = new Preview(token!, name, source, assembly, plan, doc, viewId, selection, revision(),
-                    timer.GetTimestamp(), images, edits);
+                if (token != null)
+                    previews[sessionId] = new Preview(token, name, source, assembly, plan, doc, viewId, selection, revision(),
+                        issued, images, edits);
             }
             return bytes;
         }
-        finally
+        catch (Exception e) when (group.GetStatus() == TransactionStatus.Started)
         {
-            if (group.GetStatus() == TransactionStatus.Started)
+            group.RollBack();
+            if (doc.IsValidObject && doc.Equals(app.ActiveUIDocument?.Document)) WorkingView.RestoreSelection(ui, selection);
+            if (e is OperationCanceledException && cancellation.IsCancellationRequested)
             {
-                ScriptEdits.Expect(group.RollBack(), TransactionStatus.RolledBack);
-                if (doc.IsValidObject && doc.Equals(app.ActiveUIDocument?.Document)) WorkingView.RestoreSelection(ui, selection);
+                if (!client.IsCancellationRequested)
+                    throw new RolledBackException("Stopped at the three-minute limit. Nothing was kept. Split the edit into smaller steps.", e, "time_limit");
+                throw new RolledBackException("Cancelled. Nothing was kept.", e);
             }
+            throw new RolledBackException(e.Message, e);
         }
     }
 
@@ -254,7 +315,6 @@ internal sealed class ScriptRunner(TimeProvider? clock = null,
         }
     }
 
-    private static long[] SelectedIds(UIDocument ui) => ui.Selection.GetElementIds().Select(id => id.Value).Order().ToArray();
 }
 
 internal sealed record ScriptImages(string Mode, long[]? Focus, int Size)

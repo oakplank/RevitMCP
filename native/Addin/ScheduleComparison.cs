@@ -106,9 +106,8 @@ internal static partial class ModelTools
         var doc = ui.Document;
         if (doc.IsReadOnly || doc.IsModifiable || !original.CanViewBeDuplicated(ViewDuplicateOption.Duplicate))
             throw new InvalidOperationException("Row comparison needs a writable document and a duplicable schedule.");
-        var selection = ui.Selection.GetElementIds().Select(i => i.Value).ToArray();
-        using var group = new TransactionGroup(doc, "RevitMCP inspect formatted quantities");
-        ScriptEdits.Expect(group.Start(), TransactionStatus.Started);
+        var selection = WorkingView.Selection(ui);
+        using var group = new EditGroup(doc, "RevitMCP inspect formatted quantities");
         try
         {
             ViewSchedule schedule = null!;
@@ -165,7 +164,7 @@ internal static partial class ModelTools
         }
         finally
         {
-            ScriptEdits.Expect(group.RollBack(), TransactionStatus.RolledBack);
+            group.RollBack();
             WorkingView.RestoreSelection(ui, selection);
         }
     }

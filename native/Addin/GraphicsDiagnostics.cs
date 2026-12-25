@@ -6,6 +6,32 @@ namespace RevitMCP.Addin;
 
 internal static partial class ModelTools
 {
+    // A filter can style elements only during phases in which they exist.
+    // Revit rejects requests for the presentation of Past and Future.
+    private static (PhaseStatusPresentation? Presentation, bool? Shown) PhaseDisplay(
+        PhaseFilter? filter, ElementOnPhaseStatus status)
+    {
+        if (status is ElementOnPhaseStatus.Past or ElementOnPhaseStatus.Future) return (null, false);
+        if (status == ElementOnPhaseStatus.None || filter == null) return (null, null);
+        try
+        {
+            var presentation = filter.GetPhaseStatusPresentation(status);
+            return (presentation, presentation != PhaseStatusPresentation.DontShow);
+        }
+        catch (Autodesk.Revit.Exceptions.ApplicationException) { return (null, null); }
+    }
+
+    private static string PhaseReason(Element element, ElementId phaseId, ElementOnPhaseStatus status, PhaseFilter? filter)
+    {
+        string Name(ElementId id) => $"'{element.Document.GetElement(id)?.Name}' ({id.Value})";
+        return status switch
+        {
+            ElementOnPhaseStatus.Future => $"Created in {Name(element.CreatedPhaseId)}, after view phase {Name(phaseId)}.",
+            ElementOnPhaseStatus.Past => $"Demolished in {Name(element.DemolishedPhaseId)}, before view phase {Name(phaseId)}.",
+            _ => $"Phase filter '{filter?.Name}' hides {status} elements in view phase {Name(phaseId)}."
+        };
+    }
+
     private sealed class GraphicPatternIndex
     {
         private readonly Document doc;
@@ -60,6 +86,7 @@ internal static partial class ModelTools
         var view = GraphicsView(ui, args);
         var doc = session.Document;
         var ids = session.Resolve(ui, args, token);
+        bool trace = Flag(args, "include_trace", true);
         bool includeGeometry = Flag(args, "include_geometry_subcategories", true);
         bool includeMaterials = Flag(args, "include_materials", true);
         var selection = ui.Selection.GetElementIds().ToHashSet();
@@ -91,12 +118,6 @@ internal static partial class ModelTools
         var viewPhase = phaseParameter == null ? null : doc.GetElement(phaseParameter) as Phase;
         var filterParameter = view.get_Parameter(BuiltInParameter.VIEW_PHASE_FILTER)?.AsElementId();
         var phaseFilter = filterParameter == null ? null : doc.GetElement(filterParameter) as PhaseFilter;
-        PhaseStatusPresentation? PresentationOf(ElementOnPhaseStatus status)
-        {
-            if (phaseFilter == null || status == ElementOnPhaseStatus.None) return null;
-            try { return phaseFilter.GetPhaseStatusPresentation(status); }
-            catch (Autodesk.Revit.Exceptions.ApplicationException) { return null; }
-        }
         // Revit's public API exposes only the phase status presentation
         // (ShowByCategory / ShowOverriden / DontShow), not the phase override
         // line colors or patterns, so an overridden status is reported as a
@@ -114,13 +135,13 @@ internal static partial class ModelTools
                     ElementOnPhaseStatus.Temporary, ElementOnPhaseStatus.Future, ElementOnPhaseStatus.Past
                 }.Select(status =>
                 {
-                    var presentation = PresentationOf(status);
+                    var (presentation, shown) = PhaseDisplay(phaseFilter, status);
                     return new
                     {
                         status = status.ToString(),
                         presentation = presentation?.ToString(),
                         overridden = presentation == PhaseStatusPresentation.ShowOverriden,
-                        shown = presentation != PhaseStatusPresentation.DontShow
+                        shown
                     };
                 }).ToArray()
         };
@@ -141,12 +162,14 @@ internal static partial class ModelTools
                 categoryLocked, OverrideValues(overrides, patterns)));
 
             var filterRows = new List<object>();
+            var hiddenByFilters = new List<long>();
             foreach (var filter in enabledFilters)
             {
                 if (!FilterMatches(filter, element, cat, id)) continue;
                 using var filterOverrides = view.GetFilterOverrides(filter.Id);
                 bool visible = view.GetFilterVisibility(filter.Id);
-                filterRows.Add(new
+                if (!visible) hiddenByFilters.Add(filter.Id.Value);
+                if (trace) filterRows.Add(new
                 {
                     filter_id = filter.Id.Value, name = filter.Name, kind = filter.GetType().Name, visible,
                     overrides = Settings(filterOverrides)
@@ -157,7 +180,7 @@ internal static partial class ModelTools
 
             var status = ElementOnPhaseStatus.None;
             if (element.HasPhases() && viewPhase != null) status = element.GetPhaseStatus(viewPhase.Id);
-            var presentation = PresentationOf(status);
+            var (presentation, shown) = PhaseDisplay(phaseFilter, status);
             bool phaseOverridden = presentation == PhaseStatusPresentation.ShowOverriden;
             if (phaseOverridden && phaseFilter != null)
                 layers.Add(new GraphicLayer(GraphicsPrecedence.PhaseOverride,
@@ -181,12 +204,12 @@ internal static partial class ModelTools
                     bool overridable = view.IsCategoryOverridable(subcategory.Id);
                     using var subcategoryOverride = overridable ? view.GetCategoryOverrides(subcategory.Id) : null;
                     bool? hidden = null;
-                    if (overridable)
+                    if (trace && overridable)
                     {
                         try { hidden = view.GetCategoryHidden(subcategory.Id); }
                         catch (Autodesk.Revit.Exceptions.ApplicationException) { }
                     }
-                    subcategoryRows.Add(new
+                    if (trace) subcategoryRows.Add(new
                     {
                         category_id = subcategory.Id.Value,
                         name = subcategory.Name,
@@ -222,7 +245,7 @@ internal static partial class ModelTools
                 {
                     if (doc.GetElement(materialId) is not Material material) continue;
                     bool paint = painted.Contains(materialId);
-                    materialRows.Add(new
+                    if (trace) materialRows.Add(new
                     {
                         material_id = material.Id.Value,
                         name = material.Name,
@@ -246,6 +269,39 @@ internal static partial class ModelTools
             layers.Add(new GraphicLayer(GraphicsPrecedence.ViewDefault, "Revit view default", null, false,
                 new GraphicValues()));
             var resolution = GraphicsPrecedence.Resolve(layers);
+            var elementPhase = new
+            {
+                phase_id = viewPhase?.Id.Value,
+                phase_name = viewPhase?.Name,
+                phase_filter_id = phaseFilter?.Id.Value,
+                phase_filter_name = phaseFilter?.Name,
+                status = status.ToString(),
+                presentation = presentation?.ToString(),
+                overridden = phaseOverridden,
+                shown
+            };
+            if (!trace)
+                return new
+                {
+                    element_id = id.Value,
+                    name = element.Name,
+                    category = cat?.Name,
+                    category_id = cat?.Id.Value,
+                    selected = selection.Contains(id),
+                    hidden = element.IsHidden(view),
+                    template_locked = categoryLocked,
+                    phase_status = elementPhase,
+                    hidden_by_filters = hiddenByFilters,
+                    sources = resolution.GroupBy(p => p.Value with { Value = null }).Select(group => new
+                    {
+                        source_kind = group.Key.SourceKind,
+                        source_name = group.Key.SourceName,
+                        source_id = group.Key.SourceId,
+                        locked_by_template = group.Key.LockedByTemplate,
+                        operation = group.Key.Operation,
+                        values = group.ToDictionary(p => p.Key, p => p.Value.Value)
+                    }).ToArray()
+                };
             return new
             {
                 element_id = id.Value,
@@ -258,17 +314,7 @@ internal static partial class ModelTools
                 overrides = Settings(overrides),
                 category_overrides = categoryOverride == null ? null : Settings(categoryOverride),
                 filters = filterRows.ToArray(),
-                phase_status = new
-                {
-                    phase_id = viewPhase?.Id.Value,
-                    phase_name = viewPhase?.Name,
-                    phase_filter_id = phaseFilter?.Id.Value,
-                    phase_filter_name = phaseFilter?.Name,
-                    status = status.ToString(),
-                    presentation = presentation?.ToString(),
-                    overridden = phaseOverridden,
-                    shown = presentation != PhaseStatusPresentation.DontShow
-                },
+                phase_status = elementPhase,
                 subcategories = subcategoryRows.ToArray(),
                 materials = materialRows.ToArray(),
                 effective = EffectiveMap(resolution),
@@ -280,6 +326,7 @@ internal static partial class ModelTools
         result["view_name"] = view.Name;
         result["template_control"] = templateControl;
         result["phase_status"] = phaseStatus;
+        if (!trace) result["hint"] = "Use include_trace=true for all layers. On element overrides, color=default clears only line colors.";
         result["temporary_isolation"] = view.IsTemporaryHideIsolateActive();
         return result;
     }
@@ -295,7 +342,7 @@ internal static partial class ModelTools
             if (Contains("Solid", name))
                 rows.Add(new
                 {
-                    type = "line", id = IdValue(solid), name = "Solid", built_in = true, is_solid = false,
+                    type = "line", id = IdValue(solid), name = "Solid", built_in = true, is_solid = true,
                     target = (string?)null
                 });
             foreach (var pattern in new FilteredElementCollector(doc).OfClass(typeof(LinePatternElement))
@@ -325,65 +372,6 @@ internal static partial class ModelTools
         return Page(args, "patterns", rows, row => row);
     }
 
-    private static BimResult SubcategoryOverride(View view, JsonElement args)
-    {
-        var doc = view.Document;
-        var subcategories = TargetSubcategories(doc, args);
-        var patch = GraphicPatch(doc, args);
-        bool setVisibility = args.TryGetProperty("hidden", out var hidden);
-        var projectionPattern = RequiredLinePattern(doc, args, "projection_pattern_id");
-        var cutPattern = RequiredLinePattern(doc, args, "cut_pattern_id");
-        if (patch == null && !setVisibility && projectionPattern == null && cutPattern == null)
-            throw new ArgumentException("Set hidden, one or more override fields, or a line pattern ID.");
-        var template = view.ViewTemplateId == ElementId.InvalidElementId
-            ? null : doc.GetElement(view.ViewTemplateId) as View;
-        foreach (var category in subcategories)
-        {
-            var parameter = category.CategoryType == CategoryType.Annotation
-                ? BuiltInParameter.VIS_GRAPHICS_ANNOTATION : BuiltInParameter.VIS_GRAPHICS_MODEL;
-            if (TemplateControlled(view, parameter))
-                throw new InvalidOperationException(
-                    $"View '{view.Name}' is controlled by view template '{template?.Name}' for {category.CategoryType} graphics. Edit the template or detach it with bim_views.update_view.");
-        }
-        var before = subcategories.Select(category => CategorySettings(view, category)).ToArray();
-        var expected = new Dictionary<long, string>();
-        foreach (var category in subcategories)
-        {
-            if (setVisibility)
-            {
-                if (!view.CanCategoryBeHidden(category.Id))
-                    throw new ArgumentException($"Cannot change visibility for subcategory {category.Name}.");
-                view.SetCategoryHidden(category.Id, hidden.GetBoolean());
-            }
-            if (patch == null && projectionPattern == null && cutPattern == null) continue;
-            if (!view.IsCategoryOverridable(category.Id))
-                throw new ArgumentException($"Cannot override subcategory {category.Name} in this view.");
-            using var old = view.GetCategoryOverrides(category.Id);
-            using var settings = patch == null ? new OverrideGraphicSettings(old) : patch(old);
-            if (projectionPattern != null) settings.SetProjectionLinePatternId(projectionPattern.Id);
-            if (cutPattern != null) settings.SetCutLinePatternId(cutPattern.Id);
-            expected.Add(category.Id.Value, JsonSerializer.Serialize(Settings(settings)));
-            view.SetCategoryOverrides(category.Id, settings);
-        }
-        object Read()
-        {
-            foreach (var category in subcategories)
-            {
-                using var settings = expected.ContainsKey(category.Id.Value) ? view.GetCategoryOverrides(category.Id) : null;
-                if ((setVisibility && view.GetCategoryHidden(category.Id) != hidden.GetBoolean()) ||
-                    (settings != null && expected[category.Id.Value] != JsonSerializer.Serialize(Settings(settings))))
-                    throw new InvalidOperationException(
-                        $"Revit did not retain the requested graphics for subcategory {category.Name}. Check view template controls with bim_views.update_view or whether the subcategory can be overridden in this view.");
-            }
-            return new
-            {
-                view_id = view.Id.Value, before,
-                after = subcategories.Select(category => CategorySettings(view, category)).ToArray()
-            };
-        }
-        return new(Read, ViewId: view.Id, ResultIds: subcategories.Select(category => category.Id).ToArray());
-    }
-
     private static bool TemplateControlled(View view, BuiltInParameter parameter)
     {
         if (view.ViewTemplateId == ElementId.InvalidElementId) return false;
@@ -399,11 +387,16 @@ internal static partial class ModelTools
         if (args.TryGetProperty("subcategory_ids", out _))
         {
             var seen = new HashSet<long>();
-            foreach (var id in Ids(args, "subcategory_ids"))
+            foreach (var value in args.GetProperty("subcategory_ids").EnumerateArray())
             {
+                if (!long.TryParse(value.ToString(), System.Globalization.NumberStyles.AllowLeadingSign,
+                    System.Globalization.CultureInfo.InvariantCulture, out long id) || id is 0 or -1 or < int.MinValue)
+                    throw new ArgumentException("Supply valid Revit subcategory IDs.");
                 if (!seen.Add(id)) throw new ArgumentException($"Duplicate subcategory ID {id}.");
                 var category = FindCategory(doc, new ElementId(id))
-                    ?? throw new ArgumentException($"No category or subcategory with ID {id}.");
+                    ?? throw new ArgumentException($"No subcategory with ID {id}.");
+                if (category.Parent == null)
+                    throw new ArgumentException($"{id} is a top-level category. Use set_category_graphics instead.");
                 result.Add(category);
             }
             if (result.Count == 0) throw new ArgumentException("Supply at least one subcategory ID.");
@@ -419,8 +412,7 @@ internal static partial class ModelTools
         var seenIds = new HashSet<long>();
         foreach (var name in names)
         {
-            var match = available.FirstOrDefault(category =>
-                category.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+            var match = CategoryByName(available, name, subcategory: true)
                 ?? throw new ArgumentException(
                     $"Subcategory '{name}' was not found in {parent.Name}. Available subcategories: {string.Join(", ", available.Select(category => category.Name))}.");
             if (seenIds.Add(match.Id.Value)) result.Add(match);
@@ -438,14 +430,6 @@ internal static partial class ModelTools
                 if (subcategory.Id == id) return subcategory;
         }
         return null;
-    }
-
-    private static LinePatternElement? RequiredLinePattern(Document doc, JsonElement args, string key)
-    {
-        if (!args.TryGetProperty(key, out var raw)) return null;
-        var id = new ElementId(ParseId(raw));
-        return doc.GetElement(id) as LinePatternElement
-            ?? throw new ArgumentException($"{key} must identify a LinePatternElement from list_graphic_patterns.");
     }
 
     private static bool FilterMatches(Element filter, Element element, Category? category, ElementId id) => filter switch
@@ -508,6 +492,14 @@ internal static partial class ModelTools
             SurfaceFillPattern: patterns.FillLabel(settings.SurfaceForegroundPatternId),
             CutFillColor: Hex(settings.CutForegroundPatternColor),
             CutFillPattern: patterns.FillLabel(settings.CutForegroundPatternId),
+            SurfaceBackgroundColor: Hex(settings.SurfaceBackgroundPatternColor),
+            SurfaceBackgroundPattern: patterns.FillLabel(settings.SurfaceBackgroundPatternId),
+            CutBackgroundColor: Hex(settings.CutBackgroundPatternColor),
+            CutBackgroundPattern: patterns.FillLabel(settings.CutBackgroundPatternId),
+            SurfaceFillVisible: settings.IsSurfaceForegroundPatternVisible,
+            CutFillVisible: settings.IsCutForegroundPatternVisible,
+            SurfaceBackgroundVisible: settings.IsSurfaceBackgroundPatternVisible,
+            CutBackgroundVisible: settings.IsCutBackgroundPatternVisible,
             Transparency: settings.Transparency > 0 ? settings.Transparency : null,
             Halftone: settings.Halftone ? true : null);
 
@@ -531,6 +523,10 @@ internal static partial class ModelTools
             SurfaceFillPattern: patterns.FillLabel(material.SurfaceForegroundPatternId),
             CutFillColor: Hex(material.CutForegroundPatternColor) ?? color,
             CutFillPattern: patterns.FillLabel(material.CutForegroundPatternId),
+            SurfaceBackgroundColor: IdValue(material.SurfaceBackgroundPatternId) == null ? null : Hex(material.SurfaceBackgroundPatternColor),
+            SurfaceBackgroundPattern: patterns.FillLabel(material.SurfaceBackgroundPatternId),
+            CutBackgroundColor: IdValue(material.CutBackgroundPatternId) == null ? null : Hex(material.CutBackgroundPatternColor),
+            CutBackgroundPattern: patterns.FillLabel(material.CutBackgroundPatternId),
             Transparency: material.Transparency > 0 ? material.Transparency : null);
     }
 
@@ -569,6 +565,14 @@ internal static partial class ModelTools
             surface_fill_pattern = layer.Values.SurfaceFillPattern,
             cut_fill_color = layer.Values.CutFillColor,
             cut_fill_pattern = layer.Values.CutFillPattern,
+            surface_background_color = layer.Values.SurfaceBackgroundColor,
+            surface_background_pattern = layer.Values.SurfaceBackgroundPattern,
+            cut_background_color = layer.Values.CutBackgroundColor,
+            cut_background_pattern = layer.Values.CutBackgroundPattern,
+            surface_fill_visible = layer.Values.SurfaceFillVisible,
+            cut_fill_visible = layer.Values.CutFillVisible,
+            surface_background_visible = layer.Values.SurfaceBackgroundVisible,
+            cut_background_visible = layer.Values.CutBackgroundVisible,
             transparency = layer.Values.Transparency,
             halftone = layer.Values.Halftone
         }
@@ -606,7 +610,9 @@ internal static partial class ModelTools
             : string.Join("; ", parts) + ".";
         if (templateName != null)
             summary += $" View template '{templateName}' controls the locked layers.";
-        if (phaseFilterName != null && presentation == PhaseStatusPresentation.ShowOverriden)
+        if (status is ElementOnPhaseStatus.Future or ElementOnPhaseStatus.Past)
+            summary += $" This element is outside the view phase ({status}).";
+        else if (phaseFilterName != null && presentation == PhaseStatusPresentation.ShowOverriden)
             summary += $" Phase filter '{phaseFilterName}' overrides {status} graphics; the Revit API does not expose phase override colors.";
         else if (phaseFilterName != null && presentation == PhaseStatusPresentation.DontShow)
             summary += $" Phase filter '{phaseFilterName}' hides {status} elements.";

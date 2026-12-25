@@ -13,7 +13,7 @@ internal static partial class ModelTools
         return ExportPng(doc, view, label, size);
     }
 
-    internal static object CompareViews(ElementId id, byte[] before, byte[] after)
+    internal static object CompareViews(ElementId id, byte[] before, byte[] after, List<object>? areas = null)
     {
         using var left = new MemoryStream(before);
         using var right = new MemoryStream(after);
@@ -29,6 +29,11 @@ internal static partial class ModelTools
         int[] first = new int[w * h], last = new int[first.Length];
         a.CopyPixels(first, w * 4, 0);
         b.CopyPixels(last, w * 4, 0);
+        // Keep the exact pixel count and global bounds for the client. For the
+        // review window, also group nearby changes during this same pass.
+        const int tile = 48;
+        int columns = (w + tile - 1) / tile, rows = (h + tile - 1) / tile;
+        var cells = areas == null ? null : new (int L, int T, int R, int B)?[columns * rows];
         int minX = w, minY = h, maxX = -1, maxY = -1, count = 0;
         for (int i = 0; i < first.Length; ++i)
         {
@@ -39,6 +44,33 @@ internal static partial class ModelTools
             minY = Math.Min(minY, y);
             maxX = Math.Max(maxX, x);
             maxY = Math.Max(maxY, y);
+            if (cells != null)
+            {
+                ref var cell = ref cells[y / tile * columns + x / tile];
+                cell = cell is { } c ? (Math.Min(c.L, x), Math.Min(c.T, y), Math.Max(c.R, x), Math.Max(c.B, y)) : (x, y, x, y);
+            }
+        }
+        if (areas != null && cells != null)
+        {
+            var open = new Stack<int>();
+            for (int start = 0; start < cells.Length; ++start)
+            {
+                if (cells[start] is not { } box) continue;
+                // For a dense sheet, fall back to the whole change instead of
+                // quietly omitting regions beyond the navigation limit.
+                if (areas.Count == 12) { areas.Clear(); break; }
+                open.Push(start);
+                while (open.TryPop(out int i))
+                {
+                    if (cells[i] is not { } c) continue;
+                    cells[i] = null;
+                    box = (Math.Min(box.L, c.L), Math.Min(box.T, c.T), Math.Max(box.R, c.R), Math.Max(box.B, c.B));
+                    for (int y = Math.Max(0, i / columns - 1); y <= Math.Min(rows - 1, i / columns + 1); ++y)
+                        for (int x = Math.Max(0, i % columns - 1); x <= Math.Min(columns - 1, i % columns + 1); ++x)
+                            if (cells[y * columns + x] != null) open.Push(y * columns + x);
+                }
+                areas.Add(new { left = box.L, top = box.T, right = box.R, bottom = box.B });
+            }
         }
         return new
         {
@@ -48,5 +80,5 @@ internal static partial class ModelTools
     }
 
     internal static object PngContent(string label, byte[] bytes) =>
-        new { view = label, mime_type = "image/png", data = Convert.ToBase64String(bytes) };
+        new ViewImage(label, bytes);
 }

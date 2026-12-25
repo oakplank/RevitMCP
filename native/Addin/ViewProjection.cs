@@ -86,13 +86,20 @@ internal static class ViewProjection
     }
 
     // Classifies an element's model Z span against a plan view range. The
-    // six returned zones mirror Revit's top clip, cut, bottom clip and view
+    // zones mirror Revit's top clip, cut, bottom clip and view
     // depth planes.
     internal static string ClassifyViewRange(double elemMinZ, double elemMaxZ, double cutZ,
-        double bottomZ, double topZ, double depthZ)
+        double bottomZ, double topZ, double depthZ, bool lookingUp = false)
     {
         if (elemMinZ > elemMaxZ) (elemMinZ, elemMaxZ) = (elemMaxZ, elemMinZ);
         if (elemMinZ <= cutZ + RangeEpsilon && elemMaxZ >= cutZ - RangeEpsilon) return "cut";
+        if (lookingUp)
+        {
+            if (elemMaxZ < cutZ - RangeEpsilon)
+                return elemMaxZ >= bottomZ - RangeEpsilon ? "below_cut_above_bottom" : "below_cut";
+            if (elemMinZ <= topZ + RangeEpsilon) return "above_cut_below_top";
+            return elemMinZ <= depthZ + RangeEpsilon ? "view_depth" : "above_depth";
+        }
         if (elemMaxZ < cutZ - RangeEpsilon)
         {
             if (elemMaxZ >= bottomZ - RangeEpsilon) return "below_cut_above_bottom";
@@ -103,35 +110,55 @@ internal static class ViewProjection
         return "above_top";
     }
 
-    // Estimates 2D occlusion in an orthogonal view. An opaque element in front
-    // of the target (larger view-space depth) qualifies when it covers the
-    // target's center or at least two of its four quadrant sample points.
-    internal static long[] Estimate2DOcclusion(IReadOnlyList<ProjectedBox> elements, long targetId,
-        NormBox targetBox, double targetDepth, int maxOccluders = 5)
+    // Depth and projected boxes are estimates. A wall across the middle of a
+    // target can cover its centre while leaving most of the target in view.
+    internal readonly record struct Overlap(long Id, double Depth, NormBox Bounds, double Fraction);
+    internal sealed record Occlusion(Overlap[] Hits, int Total, int Measured, double Fraction);
+    internal static Occlusion Estimate2DOcclusion(IReadOnlyList<ProjectedBox> elements, long targetId,
+        NormBox targetBox, double targetDepth, int maxOccluders = 5, long? hostId = null, long? parentId = null,
+        CancellationToken token = default)
     {
-        if (maxOccluders <= 0 || elements.Count == 0) return [];
-        double midX = (targetBox.Left + targetBox.Right) / 2;
-        double midY = (targetBox.Top + targetBox.Bottom) / 2;
-        double lowX = (targetBox.Left * 3 + targetBox.Right) / 4;
-        double highX = (targetBox.Left + targetBox.Right * 3) / 4;
-        double lowY = (targetBox.Top * 3 + targetBox.Bottom) / 4;
-        double highY = (targetBox.Top + targetBox.Bottom * 3) / 4;
-        var matches = new List<ProjectedBox>();
-        foreach (var candidate in elements)
+        if (maxOccluders <= 0 || targetBox.Area <= 0) return new([], 0, 0, 0);
+        var matches = new List<Overlap>();
+        for (int i = 0; i < elements.Count; i++)
         {
-            if (!candidate.Opaque || candidate.ElementId == targetId) continue;
-            if (candidate.Depth <= targetDepth + DepthEpsilon) continue;
-            bool coversCenter = candidate.Box.Contains(midX, midY);
-            int quadrants = 0;
-            if (candidate.Box.Contains(lowX, lowY)) quadrants++;
-            if (candidate.Box.Contains(highX, lowY)) quadrants++;
-            if (candidate.Box.Contains(lowX, highY)) quadrants++;
-            if (candidate.Box.Contains(highX, highY)) quadrants++;
-            if (!coversCenter && quadrants < 2) continue;
-            matches.Add(candidate);
+            if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+            var candidate = elements[i];
+            if (!candidate.Opaque || candidate.ElementId == targetId || candidate.Depth <= targetDepth + DepthEpsilon ||
+                candidate.ElementId == hostId || candidate.ElementId == parentId) continue;
+            var b = candidate.Box;
+            var clip = new NormBox(Math.Max(b.Left, targetBox.Left), Math.Max(b.Top, targetBox.Top),
+                Math.Min(b.Right, targetBox.Right), Math.Min(b.Bottom, targetBox.Bottom));
+            if (clip.Area > 0) matches.Add(new(candidate.ElementId, candidate.Depth, clip, clip.Area / targetBox.Area));
         }
-        return matches
-            .OrderByDescending(m => m.Depth).ThenBy(m => m.ElementId)
-            .Select(m => m.ElementId).Distinct().Take(maxOccluders).ToArray();
+
+        // The display limit must never change the verdict. Bound the union
+        // work on dense views and report when the fraction is a lower bound.
+        var largest = matches.OrderByDescending(m => m.Fraction).ThenByDescending(m => m.Depth)
+            .ThenBy(m => m.Id).Take(64).ToArray();
+        var hits = largest.Take(maxOccluders).OrderByDescending(m => m.Depth).ThenBy(m => m.Id).ToArray();
+        double fraction = largest.Length == 0 ? 0 : largest[0].Fraction == 1 ? 1 :
+            Math.Min(1, UnionArea(largest) / targetBox.Area);
+        return new(hits, matches.Count, largest.Length, fraction);
+    }
+
+    // Sweep vertical strips and merge Y intervals so overlapping boxes count once.
+    private static double UnionArea(Overlap[] overlaps)
+    {
+        var boxes = overlaps.Select(m => m.Bounds).OrderBy(b => b.Top).ToArray();
+        var edges = boxes.SelectMany(b => new[] { b.Left, b.Right }).Distinct().Order().ToArray();
+        double area = 0;
+        for (int i = 1; i < edges.Length; i++)
+        {
+            double bottom = double.NegativeInfinity, height = 0;
+            foreach (var b in boxes)
+            {
+                if (b.Right <= edges[i - 1] || b.Left >= edges[i]) continue;
+                height += Math.Max(0, b.Bottom - Math.Max(bottom, b.Top));
+                bottom = Math.Max(bottom, b.Bottom);
+            }
+            area += (edges[i] - edges[i - 1]) * height;
+        }
+        return area;
     }
 }

@@ -40,14 +40,42 @@ internal static partial class ModelTools
         SpatialElementTag or IndependentTag => "tag", TextNote => "text", Dimension => "dimension", DetailCurve => "detail_line", _ => null
     };
 
-    private static long[] TagTargets(Element tag) => tag switch
+    // Revit can store annotations drawn in a dependent view on its parent.
+    // Keep the view-specific collector for crop and visibility checks.
+    private static FilteredElementCollector DrawingItems(FilteredElementCollector items, View view)
     {
-        IndependentTag t => t.GetTaggedLocalElementIds().Select(id => id.Value).Order().ToArray(),
+        var parent = view.GetPrimaryViewId();
+        if (parent == ElementId.InvalidElementId) return items.OwnedByView(view.Id);
+        using var own = new ElementOwnerViewFilter(view.Id);
+        using var inherited = new ElementOwnerViewFilter(parent);
+        using var either = new LogicalOrFilter(own, inherited);
+        return items.WherePasses(either);
+    }
+
+    private static long[] TagTargets(Element tag, long? linkId = null) => tag switch
+    {
+        _ when linkId != null => LinkedTagTargets(tag).Where(t => t.link_instance_id == linkId).Select(t => t.linked_element_id).ToArray(),
+        IndependentTag t => t.GetTaggedLocalElementIds().Where(id => id != ElementId.InvalidElementId).Select(id => id.Value).Order().ToArray(),
         RoomTag room when IdValue(room.TaggedLocalRoomId) is { } id => [id],
         AreaTag area when area.Area is { } a => [a.Id.Value],
         Autodesk.Revit.DB.Mechanical.SpaceTag space when space.Space is { } sp => [sp.Id.Value],
         _ => []
     };
+
+    private sealed record LinkedTarget(long link_instance_id, long linked_element_id);
+
+    private static IEnumerable<LinkedTarget> LinkedTagTargets(Element tag)
+    {
+        IEnumerable<LinkElementId> targets = tag switch
+        {
+            IndependentTag t => t.GetTaggedElementIds(),
+            RoomTag room when room.TaggedRoomId is { } id => [id],
+            _ => []
+        };
+        foreach (var id in targets)
+            if (IdValue(id.LinkInstanceId) is { } link && IdValue(id.LinkedElementId) is { } target)
+                yield return new LinkedTarget(link, target);
+    }
 
     internal static string? SafeTagText(Element tag)
     {
@@ -71,7 +99,7 @@ internal static partial class ModelTools
     private static double?[] DimensionValues(Dimension d) => d.NumberOfSegments == 0 ?
         [d.Value] : d.Segments.Cast<DimensionSegment>().Select(s => s.Value).ToArray();
 
-    private static object AnnotationData(Element element)
+    private static Dictionary<string, object?> AnnotationData(Element element)
     {
         var data = new Dictionary<string, object?>
         {
@@ -81,6 +109,8 @@ internal static partial class ModelTools
         void Tag(string? text, XYZ position, bool leader, bool orphaned)
         {
             data["element_ids"] = TagTargets(element);
+            var linked = LinkedTagTargets(element).ToArray();
+            if (linked.Length > 0) data["linked_targets"] = linked;
             data["text"] = text;
             data["point_ft"] = Point(position);
             data["has_leader"] = leader;
@@ -92,7 +122,7 @@ internal static partial class ModelTools
                 Tag(SafeTagText(s), s.TagHeadPosition, s.HasLeader, s.IsOrphaned);
                 data["orientation"] = s.TagOrientation == SpatialElementTagOrientation.Model ? "Model" : s.TagOrientation.ToString();
                 data["rotation_degrees"] = Math.Round(s.RotationAngle * 180.0 / Math.PI, 4);
-                data["has_elbow"] = s.HasElbow;
+                data["has_elbow"] = s.HasLeader && s.HasElbow;
                 if (s.HasLeader)
                 {
                     try { data["leader_end_ft"] = Point(s.LeaderEnd); } catch (Exception e) when (RecoverableReadError(e)) { }
@@ -106,13 +136,14 @@ internal static partial class ModelTools
                 Tag(SafeTagText(t), t.TagHeadPosition, t.HasLeader, t.IsOrphaned);
                 data["orientation"] = t.TagOrientation == TagOrientation.AnyModelDirection ? "Model" : t.TagOrientation.ToString();
                 data["rotation_degrees"] = Math.Round(t.RotationAngle * 180.0 / Math.PI, 4);
-                data["leader_end_condition"] = t.LeaderEndCondition.ToString();
-                var linked = t.GetTaggedElementIds()
-                    .Where(id => id.LinkedElementId != ElementId.InvalidElementId)
-                    .Select(id => new { link_instance_id = id.HostElementId.Value, linked_element_id = id.LinkedElementId.Value })
-                    .ToArray();
-                if (linked.Length > 0) data["linked_targets"] = linked;
-                var refs = t.GetTaggedReferences();
+                data["leader_end_condition"] = t.HasLeader ? t.LeaderEndCondition.ToString() : null;
+                IList<Reference> refs;
+                try { refs = t.GetTaggedReferences(); }
+                catch (Exception e) when (RecoverableReadError(e))
+                {
+                    data["references_available"] = false;
+                    break;
+                }
                 data["is_multi_reference"] = refs.Count > 1;
                 if (t.HasLeader && refs.Count == 1)
                 {
@@ -152,13 +183,52 @@ internal static partial class ModelTools
         return data;
     }
 
-    private static object Annotations(View view, JsonElement args)
+    private static object Annotations(View view, BimSession session, JsonElement args, CancellationToken token)
     {
         var kind = Text(args, "kind");
-        using var collector = new FilteredElementCollector(view.Document, view.Id);
-        var results = collector.OwnedByView(view.Id).WhereElementIsNotElementType()
-            .Where(e => AnnotationKind(e) is { } k && (kind == null || k == kind)).OrderBy(e => e.Id.Value).ToArray();
-        return Page(args, "annotations", results, AnnotationData);
+        long? linkId = args.TryGetProperty("link_instance_id", out _)
+            ? Required<RevitLinkInstance>(view.Document, args, "link_instance_id").Id.Value : null;
+        HashSet<long>? targets = linkId != null ? Ids(args, "linked_element_ids").ToHashSet()
+            : args.TryGetProperty("result_handle", out var handle)
+            ? session.ResolveSet(handle, token).Select(id => id.Value).ToHashSet()
+            : args.TryGetProperty("target_ids", out _) ? Ids(args, "target_ids").ToHashSet() : null;
+        var tagType = RequestedTagType(view.Document, args);
+        bool includeHidden = Flag(args, "include_hidden");
+        int unresolved = 0;
+        bool Match(Element element)
+        {
+            token.ThrowIfCancellationRequested();
+            if (AnnotationKind(element) is not { } k || kind != null && k != kind) return false;
+            if (tagType != null && tagType.Id != element.GetTypeId()) return false;
+            if (targets == null) return true;
+            if (k == "tag") return TagTargets(element, linkId).Any(targets.Contains);
+            if (linkId != null || element is not Dimension dimension) return false;
+            if (!dimension.AreReferencesAvailable || dimension.References is not { } references)
+            {
+                unresolved++;
+                return false;
+            }
+            return references.Cast<Reference>().Any(r => r.LinkedElementId == ElementId.InvalidElementId &&
+                targets.Contains(r.ElementId.Value));
+        }
+        var shown = includeHidden ? VisibleDrawingItems(view) : null;
+        using var collector = includeHidden ? new FilteredElementCollector(view.Document)
+            : new FilteredElementCollector(view.Document, view.Id);
+        var results = DrawingItems(collector, view).WhereElementIsNotElementType()
+            .Where(Match).OrderBy(e => e.Id.Value).ToArray();
+        var page = Page(args, "annotations", results, item =>
+        {
+            var data = AnnotationData(item);
+            if (shown != null)
+            {
+                data["in_view_collection"] = shown.Contains(item.Id);
+                data["hidden_in_view"] = item.IsHidden(view) || item.Category is { } category && view.GetCategoryHidden(category.Id);
+            }
+            return data;
+        });
+        if (IdValue(view.GetPrimaryViewId()) is long primary) page["primary_view_id"] = primary;
+        if (unresolved > 0) page["unresolved_dimensions"] = unresolved;
+        return page;
     }
 
     private static XYZ InView(View view, XYZ point)
@@ -183,13 +253,24 @@ internal static partial class ModelTools
         using var line = DrawingLine(doc, view, Vector(args.GetProperty("line_start_ft")), Vector(args.GetProperty("line_end_ft")));
         using var references = new ReferenceArray();
         var keys = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var value in args.GetProperty("stable_references").EnumerateArray())
+        bool family = args.TryGetProperty("family_references", out var planes);
+        foreach (var value in (family ? planes : args.GetProperty("stable_references")).EnumerateArray())
         {
-            var key = value.GetString()!;
-            if (!keys.Add(key)) throw new ArgumentException("Choose distinct stable_references.");
-            var reference = Reference.ParseFromStableRepresentation(doc, key);
+            Reference? reference;
+            if (family)
+            {
+                var instance = Required<FamilyInstance>(doc, value, "element_id");
+                var kind = Enum.Parse<FamilyInstanceReferenceType>(value.GetProperty("kind").GetString()!);
+                var matches = instance.GetReferences(kind);
+                if (matches?.Count != 1)
+                    throw new ArgumentException($"Element {instance.Id.Value} has {matches?.Count ?? 0} {kind} references. Choose a unique plane or use stable_references from get_geometry_references.");
+                reference = matches[0];
+            }
+            else reference = Reference.ParseFromStableRepresentation(doc, value.GetString()!);
             if (reference == null || doc.GetElement(reference.ElementId) == null || reference.LinkedElementId != ElementId.InvalidElementId)
                 throw new ArgumentException("Use current local references from get_geometry_references.");
+            if (!keys.Add(reference.ConvertToStableRepresentation(doc)))
+                throw new ArgumentException("Choose distinct dimension references.");
             references.Append(reference);
         }
         var dim = args.TryGetProperty("dimension_type_id", out _)
@@ -220,7 +301,10 @@ internal static partial class ModelTools
         if (args.TryGetProperty("tagged_element_id", out var targetIdProp))
         {
             long targetId = ParseId(targetIdProp);
-            var matches = refs.Where(r => r.ElementId.Value == targetId || r.LinkedElementId.Value == targetId).ToArray();
+            long? link = args.TryGetProperty("link_instance_id", out var key) ? ParseId(key) : null;
+            var matches = refs.Where(r => IdValue(r.LinkedElementId) is long linked
+                ? linked == targetId && (link == null || link == r.ElementId.Value)
+                : link == null && r.ElementId.Value == targetId).ToArray();
             if (matches.Length != 1)
                 throw new ArgumentException($"Could not uniquely match tagged_element_id={targetId} on tag {tag.Id.Value}.");
             return matches[0];
@@ -228,6 +312,25 @@ internal static partial class ModelTools
         if (refs.Count > 1)
             throw new ArgumentException($"Tag {tag.Id.Value} references {refs.Count} elements. Supply tagged_element_id to disambiguate leader edits.");
         return refs[0];
+    }
+
+    // A target supplied with a head move is also a constraint. A link's
+    // own ID never substitutes for the element ID inside that link.
+    private static void CheckTagTarget(Element tag, JsonElement args)
+    {
+        if (!args.TryGetProperty("tagged_element_id", out var key)) return;
+        if (tag is IndependentTag { IsOrphaned: true } or SpatialElementTag { IsOrphaned: true })
+            throw new ArgumentException($"Tag {tag.Id.Value} is orphaned.");
+        if (tag is IndependentTag independent)
+        {
+            ResolveTagLeaderReference(independent, args);
+            return;
+        }
+        long? link = args.TryGetProperty("link_instance_id", out var id) ? ParseId(id) : null;
+        long target = ParseId(key);
+        if (tag is not SpatialElementTag || !(TagTargets(tag, link).Contains(target) ||
+            link == null && LinkedTagTargets(tag).Any(t => t.linked_element_id == target)))
+            throw new ArgumentException($"Tag {tag.Id.Value} does not reference tagged_element_id={target} in this scope.");
     }
 
     private static double AngularDelta(double actualRad, double expectedRad) =>
@@ -424,12 +527,14 @@ internal static partial class ModelTools
         if (op == "update_annotation")
         {
             var annotation = Required<Element>(doc, args, "annotation_id");
+            CheckTagTarget(annotation, args);
             var verify = EditAnnotation(annotation, args);
             return new(() =>
             {
                 verify();
+                CheckTagTarget(annotation, args);
                 return new { annotation = AnnotationData(annotation) };
-            }, ViewId: annotation.OwnerViewId);
+            }, ViewId: annotation.OwnerViewId, ResultIds: [annotation.Id]);
         }
         var view = ResolveView(ui, args);
         if (view.AreAnnotationCategoriesHidden) throw new ArgumentException("Annotations are hidden. Use update_view with hide_annotations=false.");
@@ -473,7 +578,8 @@ internal static partial class ModelTools
             if (items[0] is Dimension d)
             {
                 var values = DimensionValues(d);
-                if (d.References?.Size != args.GetProperty("stable_references").GetArrayLength() ||
+                var input = args.TryGetProperty("family_references", out var family) ? family : args.GetProperty("stable_references");
+                if (d.References?.Size != input.GetArrayLength() ||
                     values.Length == 0 || values.Any(v => v == null || !(v > 1e-7)))
                     throw new ArgumentException("The requested references did not produce a measurable dimension.");
                 if (args.TryGetProperty("expected_length_ft", out var length) && Math.Abs(values.Sum()!.Value - length.GetDouble()) > 1e-5)

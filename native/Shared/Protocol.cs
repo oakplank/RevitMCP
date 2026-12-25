@@ -9,7 +9,20 @@ namespace RevitMCP;
 
 // There is one in-flight call on each pipe. Closing the pipe cancels queued work
 // and discards all trust and preview handles associated with this connection.
-internal sealed record Request(string Name, JsonElement Arguments);
+internal sealed record Request(string Name, JsonElement Arguments)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public int DeferAfterSeconds { get; init; }
+
+    // A note lookup cannot acknowledge a project change.
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ImplicitProjectRead { get; init; }
+
+    // Revit writes exports in one blocking call. Allow longer for a sheet set.
+    internal bool IsExport => Name is "export_views_pdf" or "export_views_dwg";
+    internal TimeSpan ReplyTimeout => TimeSpan.FromMinutes(IsExport ? 15 :
+        Name is "execute_revit_code" or "build_house" or "commit_bim_edit" ? 6 : 3);
+}
 
 internal static class Protocol
 {
@@ -19,6 +32,23 @@ internal static class Protocol
     // the contract of a different add-in release.
     public static string PipeName(int pid) => $"RevitMCP.v1.{Target.Year}.{Target.Version}.{pid}";
     public static object Error(string message) => new { is_error = true, error = message };
+
+    // Revit observes reads before the first project check. The bridge also
+    // remembers the last confirmed project across a pipe reconnect.
+    internal static JsonElement ProjectChanged(JsonElement reply, string? id, string? title)
+    {
+        var fields = reply.EnumerateObject().ToDictionary(p => p.Name, p => p.Value);
+        fields["project_changed"] = JsonSerializer.SerializeToElement(true);
+        fields["previous_document_id"] = JsonSerializer.SerializeToElement(id);
+        fields["previous_document_title"] = JsonSerializer.SerializeToElement(title);
+        bool savedAs = id != null && reply.TryGetProperty("save_as", out var save) && save.ValueKind == JsonValueKind.Object &&
+            save.TryGetProperty("from_document_id", out var prior) && prior.ValueEquals(id);
+        fields["project_warning"] = JsonSerializer.SerializeToElement(savedAs
+            ? "Save As changed the document ID. Confirm the new file, recheck IDs and read its journal before doing more work."
+            : "The active document changed or was reopened. Stop and confirm the project. " +
+              "Recheck IDs. Do not reuse sets, snapshots or previews. Check for earlier commits in the original project and any Save As copy.");
+        return JsonSerializer.SerializeToElement(fields);
+    }
 
     // JSON parsers can disagree on which duplicate key wins. Resolve no method,
     // tool, argument or approval token until the entire message is unambiguous.
@@ -56,10 +86,16 @@ internal static class Protocol
         var message = ParseMessage(bytes);
         if (message.ValueKind != JsonValueKind.Object ||
             !message.TryGetProperty(nameof(Request.Name), out var name) || name.ValueKind != JsonValueKind.String ||
-            !message.TryGetProperty(nameof(Request.Arguments), out var args) || args.ValueKind != JsonValueKind.Object ||
-            message.EnumerateObject().Count() != 2)
+            !message.TryGetProperty(nameof(Request.Arguments), out var args) || args.ValueKind != JsonValueKind.Object)
             throw new JsonException("Expected a tool name and arguments.");
-        return new Request(name.GetString()!, args);
+        int seconds = 0;
+        bool defer = message.TryGetProperty(nameof(Request.DeferAfterSeconds), out var wait);
+        bool probe = message.TryGetProperty(nameof(Request.ImplicitProjectRead), out var implicitRead);
+        if (message.EnumerateObject().Count() != (defer || probe ? 3 : 2) ||
+            probe && (defer || !name.ValueEquals("get_revit_project_info") || implicitRead.ValueKind != JsonValueKind.True) ||
+            defer && (wait.ValueKind != JsonValueKind.Number || !wait.TryGetInt32(out seconds) || seconds is < 1 or > 120))
+            throw new JsonException("Invalid request options.");
+        return new Request(name.GetString()!, args) { DeferAfterSeconds = seconds, ImplicitProjectRead = probe };
     }
 
     public static async Task<byte[]> ReadAsync(Stream stream, int limit, CancellationToken cancellation)

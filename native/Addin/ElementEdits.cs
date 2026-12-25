@@ -8,7 +8,8 @@ internal static partial class ModelTools
 {
     private static T Required<T>(Document doc, JsonElement args, string field) where T : Element
     {
-        var id = ParseId(args.GetProperty(field));
+        var input = args.GetProperty(field);
+        var id = typeof(T) == typeof(Phase) ? ParsePhaseId(input) : ParseId(input);
         return doc.GetElement(new ElementId(id)) as T ?? throw new ArgumentException($"Expected a {typeof(T).Name} at {field}={id}.");
     }
 
@@ -69,8 +70,10 @@ internal static partial class ModelTools
             return new
             {
                 type_id = target.Id.Value, type_name = TypeName(target), family_name = target.FamilyName,
-                source_type_name = duplicate || rename ? prior : null, affected_targets = ids.Length,
-                previous_types = previous.Distinct().Take(100).ToArray(), instance_ids = ids.Select(id => id.Value).Take(500)
+                source_type_name = duplicate || rename ? prior : null, affected_targets = rename ? 1 : ids.Length,
+                affects_all_instances = rename,
+                previous_types = previous.Distinct().Take(100).ToArray(), previous_types_truncated = previous.Distinct().Skip(100).Any(),
+                instance_ids = ids.Select(id => id.Value).Take(500), instance_ids_truncated = ids.Length > 500
             };
         }
         return new(Read, ids.Select(id => id.Value).ToArray(), ResultIds: [target.Id]);
@@ -81,11 +84,29 @@ internal static partial class ModelTools
         LocationPoint p => p.Point, LocationCurve { Curve.IsBound: true } l => l.Curve.GetEndPoint(0), _ => null
     };
 
+    // Keep this detail in the review window. A copy can create additional
+    // elements, so never pair the two lists by index or reuse a source ID.
+    private static object? TransformState(Element e, string op)
+    {
+        if (op == "set_element_pinned") return e.Pinned;
+        if (op == "orient_family_instances" && e is FamilyInstance instance)
+            return new { hand_flipped = instance.HandFlipped, facing_flipped = instance.FacingFlipped };
+        if (op == "rotate_elements" && e.Location is LocationPoint point)
+        {
+            double? degrees = null;
+            try { degrees = point.Rotation * 180 / Math.PI; }
+            catch (Autodesk.Revit.Exceptions.InvalidOperationException) { } // Some point elements have no rotation.
+            return new { point = Point(point.Point), degrees };
+        }
+        return Location(e);
+    }
+
     private static BimResult TransformTargets(UIDocument ui, BimSession session, string op, JsonElement args, CancellationToken token)
     {
         var ids = RequiredTargets(ui, session, args, token, 1000);
         var doc = session.Document;
         var expected = new Dictionary<long, XYZ>();
+        var prior = new List<object?>();
         bool copy = op == "copy_elements";
         Transform? transform = null;
         if (op == "rotate_elements")
@@ -97,6 +118,20 @@ internal static partial class ModelTools
             if (offset.GetLength() < 1e-8) throw new ArgumentException("Use a nonzero offset.");
             transform = Transform.CreateTranslation(offset);
         }
+        // Compare the resolved source IDs, before CopyElements assigns new ones.
+        // Different input orders, handles and capture options can describe the same move.
+        string[]? relative = null;
+        if (transform != null)
+        {
+            var vector = op == "rotate_elements" ? "pivot_ft" : "offset_ft";
+            var action = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                op, ids = ids.Select(id => id.Value).Order(),
+                vector = args.GetProperty(vector).EnumerateArray().Select(v => v.GetDouble()),
+                degrees = op == "rotate_elements" ? args.GetProperty("degrees").GetDouble() : 0
+            });
+            relative = [Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(action))];
+        }
         var hasHand = args.TryGetProperty("hand_flipped", out var hand);
         var hasFacing = args.TryGetProperty("facing_flipped", out var facing);
         if (op == "orient_family_instances" && !hasHand && !hasFacing)
@@ -107,6 +142,7 @@ internal static partial class ModelTools
             var e = doc.GetElement(id);
             if (e is ElementType or View or Autodesk.Revit.DB.ProjectInfo) throw new ArgumentException($"Use instances for {op}.");
             CheckEditable(e, op == "set_element_pinned" || copy);
+            if (!copy && prior.Count < ReviewRows.Limit) prior.Add(TransformState(e, op));
             if (op == "set_element_pinned") e.Pinned = Flag(args, "pinned");
             if (op == "orient_family_instances")
             {
@@ -132,7 +168,7 @@ internal static partial class ModelTools
                 token.ThrowIfCancellationRequested();
                 var e = doc.GetElement(id) ?? throw new InvalidOperationException($"Lost element {id.Value}.");
                 if (expected.TryGetValue(id.Value, out var point) && (Anchor(e) is not XYZ actual || actual.DistanceTo(point) > 1e-6))
-                    throw new InvalidOperationException($"Constraints prevented the requested transform of {id.Value}.");
+                    throw new InvalidOperationException($"Element {id.Value} is not at its requested position. Check constraints and any later move or rotation.");
                 var f = e as FamilyInstance;
                 if ((hasHand && f?.HandFlipped != hand.GetBoolean()) || (hasFacing && f?.FacingFlipped != facing.GetBoolean())
                     || (op == "set_element_pinned" && e.Pinned != Flag(args, "pinned")))
@@ -146,7 +182,19 @@ internal static partial class ModelTools
             }
             return new { count = ids.Length, checked_anchors = expected.Count, elements = measured, truncated = ids.Length > measured.Count };
         }
-        return new(Read, ids.Select(id => id.Value).ToArray(), ResultIds: ids);
+        object Review(ReviewRows budget)
+        {
+            int shown = budget.Take(ids.Length);
+            var changes = ids.Take(shown).Select((id, i) =>
+            {
+                token.ThrowIfCancellationRequested();
+                var e = doc.GetElement(id);
+                return new { element_id = id.Value, element = ReviewElement(e),
+                    before = copy ? null : prior[i], after = TransformState(e, op) };
+            });
+            return new { count = ids.Length, checked_anchors = expected.Count, transforms = changes, truncated = shown < ids.Length };
+        }
+        return new(Read, ids.Select(id => id.Value).ToArray(), ResultIds: ids, RelativeChanges: relative, Review: Review);
     }
 
     private static BimResult Delete(Document doc, ElementId[] ids, JsonElement args, CancellationToken token, bool schedule = false)
@@ -164,7 +212,8 @@ internal static partial class ModelTools
                 || (e is View && !(schedule && e is ViewSchedule && ids.Contains(id))))
                 throw new ArgumentException($"Protected {e.GetType().Name} {id.Value}.");
             CheckEditable(e, unpin);
-            info.Add(new { element_id = id.Value, category = e.Category?.Name, name = e.Name, pinned = e.Pinned });
+            info.Add(new { element_id = id.Value, category = e.Category?.Name, name = e.Name, pinned = e.Pinned,
+                mark = e.get_Parameter(BuiltInParameter.ALL_MODEL_MARK)?.AsString(), dependent = !ids.Contains(id) });
             if (e.Pinned && ids.Contains(id)) e.Pinned = false;
         }
         var removed = doc.Delete(ids);

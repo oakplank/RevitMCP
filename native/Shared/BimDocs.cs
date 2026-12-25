@@ -19,9 +19,17 @@ internal static partial class BimCatalog
     private static IEnumerable<BimOperation> DocumentationTools()
     {
         const string sheets = "bim_sheets";
+        var revisions = Page();
+        revisions.Add("sheet_id", Id);
+        revisions.Add("sheet_number", Str());
         yield return Op(sheets, "list_revisions",
-            "List project revisions in sequence order with issue fields, visibility and the number of sheets whose revision schedules include each revision.",
-            Page());
+            "List project revisions and sheet counts, or pass sheet_id or an exact sheet_number for the scheduled revisions on that sheet, including numbers, explicit inclusions and cloud counts. With PerSheet numbering, project-wide rows have no single revision_number. Check title_block_revision_schedule_count and confirm printed rows in the PDF. Visibility applies to clouds and tags. Counts include unprinted clouds and sheets without a revision table.",
+            revisions, check: args =>
+            {
+                CheckNonblankField(args, "sheet_number");
+                if (args.TryGetProperty("sheet_id", out _) && args.TryGetProperty("sheet_number", out _))
+                    throw new ArgumentException("Use sheet_id or sheet_number, not both.");
+            });
 
         yield return Op(sheets, "create_revision",
             "Create a new unissued project revision. description is required. visibility chooses Hidden, CloudAndTagVisible or TagVisible.",
@@ -32,7 +40,7 @@ internal static partial class BimCatalog
             }, ["description"], BimAction.Preview, args => CheckNonblankField(args, "description"));
 
         yield return Op(sheets, "set_sheet_revisions",
-            "Include or exclude project revisions in the Revisions On Sheet schedule of one or more sheets. mode=add appends, remove detaches explicit inclusion, replace sets the exact additional revision list. An empty revision_ids list clears explicit additions in replace mode.",
+            "Include or exclude project revisions in the Revisions On Sheet schedule of one or more sheets. mode=add appends, remove detaches explicit inclusion, replace sets the exact additional revision list. In replace mode [] clears explicit additions. Check scheduled_revision_ids. Clouds can keep revisions on a sheet after removal.",
             new()
             {
                 ["sheet_ids"] = Many(Id, 200), ["revision_ids"] = Many(Id, 100, 0),
@@ -49,7 +57,7 @@ internal static partial class BimCatalog
         align.Add("placement_ids", Many(Id, 50));
         align.Add("axis", One("left", "right", "top", "bottom", "center_x", "center_y"));
         yield return Op(sheets, "align_viewports",
-            "Align viewports or schedules on one sheet along an edge or center axis, or copy the anchor's exact sheet center onto target placements on other sheets. Margins, gaps and overlaps are verified. Paper coordinates in mm from the sheet's lower left. Default margins follow long border lines in a sheet image. To override use margins_mm=[left,bottom,right,top]. gap_mm defaults to 8.",
+            "Align viewports or schedules on one sheet along an edge or center axis, or copy the anchor's exact sheet center onto target placements on other sheets. Two steps can align different axes to different anchors. Final alignments, margins, gaps and overlaps are verified. Paper coordinates in mm from the sheet's lower left. Default margins follow long border lines in a sheet image. To override use margins_mm=[left,bottom,right,top]. gap_mm defaults to 8.",
             align, ["mode", "anchor_placement_id", "placement_ids"], BimAction.Preview, args =>
             {
                 bool onSheet = args.GetProperty("mode").ValueEquals("align_on_sheet");
@@ -59,11 +67,11 @@ internal static partial class BimCatalog
             });
 
         yield return Op(sheets, "export_views_pdf",
-            "Export views and sheets to PDF with native PDF options. Requires an absolute output_directory. combine=true merges into file_name (default derived from the project title); combine=false exports each view separately with Revit naming. Returns the exact exported file paths and byte sizes.",
+            "Export views and sheets to PDF with native PDF options. Requires an absolute output_directory. combine=true merges into file_name (default derived from the project title); combine=false exports separate files with Revit naming. Use a new name or a fresh folder. Set allow_overwrite only for intentional replacement. Returns paths and sizes.",
             new()
             {
                 ["view_ids"] = Many(Id, 200), ["output_directory"] = Str(512), ["file_name"] = Str(200),
-                ["combine"] = Flag, ["color_depth"] = One("Color", "GrayScale", "BlackLine"),
+                ["combine"] = Flag, ["allow_overwrite"] = Flag, ["color_depth"] = One("Color", "GrayScale", "BlackLine"),
                 ["raster_quality"] = One("Low", "Medium", "High", "Presentation"),
                 ["hide_crop_boundaries"] = Flag, ["hide_scope_boxes"] = Flag,
                 ["hide_reference_plane"] = Flag, ["stop_on_error"] = Flag
@@ -80,11 +88,11 @@ internal static partial class BimCatalog
             });
 
         yield return Op(sheets, "export_views_dwg",
-            "Export views and sheets to DWG with native DWG options. Requires an absolute output_directory. setup_name selects a project DWG export setup when present; file_name_prefix is an optional plain file name or prefix. Returns the exact exported file paths and byte sizes.",
+            "Export views and sheets to DWG with native DWG options. Requires an absolute output_directory. setup_name selects a project DWG export setup when present; file_name_prefix is optional. Use a fresh folder. Set allow_overwrite only for intentional replacement. Check companion_files for plot settings and images.",
             new()
             {
                 ["view_ids"] = Many(Id, 200), ["output_directory"] = Str(512),
-                ["file_name_prefix"] = Str(120), ["setup_name"] = Str(128), ["merged_views"] = Flag
+                ["file_name_prefix"] = Str(120), ["allow_overwrite"] = Flag, ["setup_name"] = Str(128), ["merged_views"] = Flag
             }, ["view_ids", "output_directory"], BimAction.Ui, args =>
             {
                 if (string.IsNullOrWhiteSpace(args.GetProperty("output_directory").GetString()))
@@ -104,10 +112,10 @@ internal static partial class BimCatalog
             detail);
 
         yield return Op(annotations, "create_revision_cloud",
-            "Create a native RevisionCloud in a graphical view or sheet from a closed polygon of model XYZ feet projected onto the view. Supply at least 3 points; the polygon is auto-closed and wound clockwise. Requires an unissued revision.",
+            "Create a native RevisionCloud in a graphical view or sheet from a closed polygon of model XYZ feet projected onto the view. Supply at least 3 points and an unissued revision. The polygon closes automatically. On sheets, check paper_origin_ft in get_sheet_layout. A cloud past a verified paper edge blocks commit unless allow_off_sheet=true. It may affect the schedule without printing.",
             ViewFields(new()
             {
-                ["revision_id"] = Id, ["points_ft"] = Many(Point, 200, 3),
+                ["revision_id"] = Id, ["points_ft"] = Many(Point, 200, 3), ["allow_off_sheet"] = Flag,
                 ["comments"] = Str(500), ["mark"] = Str(100)
             }), ["revision_id", "points_ft"], BimAction.Preview);
 

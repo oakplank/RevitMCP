@@ -10,6 +10,12 @@ internal readonly record struct PaperBox(double Left, double Bottom, double Righ
     internal double X => (Left + Right) / 2;
     internal double Y => (Bottom + Top) / 2;
     internal PaperBox Shift(double x, double y) => new(Left + x, Bottom + y, Right + x, Top + y);
+    internal PaperBox? Intersection(PaperBox b)
+    {
+        var box = new PaperBox(Math.Max(Left, b.Left), Math.Max(Bottom, b.Bottom),
+            Math.Min(Right, b.Right), Math.Min(Top, b.Top));
+        return box.Width < 0 || box.Height < 0 ? null : box;
+    }
     internal PaperBox Union(PaperBox b) => new(Math.Min(Left, b.Left), Math.Min(Bottom, b.Bottom),
         Math.Max(Right, b.Right), Math.Max(Top, b.Top));
     internal bool Contains(PaperBox b) => b.Left >= Left - Epsilon && b.Right <= Right + Epsilon &&

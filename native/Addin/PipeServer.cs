@@ -11,11 +11,20 @@ internal sealed class PipeServer(
     string pipeName,
     string bridgePath,
     Func<Request, string, CancellationToken, Task<byte[]>> dispatch,
-    Action<string> disconnected) : IDisposable
+    Action<string> disconnected, Action<string>? connected = null) : IDisposable
 {
     private readonly CancellationTokenSource stop = new();
-    private readonly SemaphoreSlim connections = new(8);
-    internal string? Failure { get; private set; }
+    internal const int Limit = 8;
+    private const int Instances = 32; // Served, being refused, and one listening.
+    private readonly SemaphoreSlim connections = new(Limit);
+    // Refused before a session exists. The bridge may connect again on its next call.
+    private static readonly byte[] Full = JsonSerializer.SerializeToUtf8Bytes(new
+    {
+        is_error = true, status = "not_started", connection = "refused",
+        error = $"RevitMCP already serves {Limit} connections. Nothing ran. Close an MCP client that no longer needs Revit and try again."
+    });
+    private volatile string? failure;
+    internal string? Failure => failure;
 
     private NamedPipeServerStream Listen(bool first = false)
     {
@@ -28,7 +37,7 @@ internal sealed class PipeServer(
         acl.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
             PipeAccessRights.FullControl, AccessControlType.Deny));
         acl.AddAccessRule(new PipeAccessRule(identity.User!, PipeAccessRights.FullControl, AccessControlType.Allow));
-        return NamedPipeServerStreamAcl.Create(pipeName, PipeDirection.InOut, 9, PipeTransmissionMode.Byte,
+        return NamedPipeServerStreamAcl.Create(pipeName, PipeDirection.InOut, Instances, PipeTransmissionMode.Byte,
             PipeOptions.Asynchronous | (first ? PipeOptions.FirstPipeInstance : 0), 0, 0, acl);
     }
 
@@ -38,32 +47,59 @@ internal sealed class PipeServer(
         _ = Task.Run(() => AcceptAsync(first, stop.Token));
     }
 
-    private async Task AcceptAsync(NamedPipeServerStream next, CancellationToken shutdown)
+    // Always accept. A client that connects while nobody accepts, then leaves,
+    // breaks that pipe instance. Replace it. Only shutdown ends this loop.
+    private async Task AcceptAsync(NamedPipeServerStream? next, CancellationToken shutdown)
     {
         try
         {
             while (true)
             {
-                await connections.WaitAsync(shutdown);
-                await next.WaitForConnectionAsync(shutdown);
+                try
+                {
+                    next ??= Listen();
+                    failure = null;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    failure = ex.Message; // Shown in Session until a listener exists again.
+                    await Task.Delay(1000, shutdown);
+                    continue;
+                }
+                try { await next.WaitForConnectionAsync(shutdown); }
+                catch (IOException)
+                {
+                    next.Dispose();
+                    next = null;
+                    continue;
+                }
                 var client = next;
-                next = Listen();
+                next = null;
                 _ = Task.Run(() => ServeAsync(client, shutdown));
             }
         }
         catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
-        catch (Exception ex) { Failure = ex.Message; }
-        finally { next.Dispose(); }
+        finally { next?.Dispose(); }
     }
 
     private async Task ServeAsync(NamedPipeServerStream pipe, CancellationToken shutdown)
     {
         using var session = CancellationTokenSource.CreateLinkedTokenSource(shutdown);
         string? id = null;
+        bool admitted = false;
         try
         {
             Peer.CheckClient(pipe, bridgePath);
+            admitted = connections.Wait(0);
+            if (!admitted)
+            {
+                session.CancelAfter(TimeSpan.FromSeconds(10));
+                await Protocol.ReadAsync(pipe, Protocol.RequestLimit, session.Token);
+                await Protocol.WriteAsync(pipe, Full, Protocol.ReplyLimit, session.Token);
+                return;
+            }
             id = Guid.NewGuid().ToString("N");
+            connected?.Invoke(id);
             Task<byte[]> Read() => Protocol.ReadAsync(pipe, Protocol.RequestLimit, session.Token);
             var next = Read();
             while (true)
@@ -92,7 +128,7 @@ internal sealed class PipeServer(
             session.Cancel();
             pipe.Dispose();
             if (id != null) disconnected(id);
-            connections.Release();
+            if (admitted) connections.Release();
         }
     }
 
